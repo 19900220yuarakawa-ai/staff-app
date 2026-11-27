@@ -194,16 +194,41 @@ function prevRoundRange(evals){
   return {start:new Date(prev[0]),end:new Date(latest[0])};
 }
 
+// 期間: 評価の作成日を30日以上の空白で区切って期を自動生成する (period_id は使われていないため日付で判定)
+function buildPeriods(evals){
+  const dates=[...new Set((evals||[]).map(e=>e.created_at).filter(Boolean))].sort();
+  if(!dates.length)return [];
+  const segs=[[dates[0]]];
+  for(let i=1;i<dates.length;i++){
+    const gap=new Date(dates[i])-new Date(dates[i-1]);
+    if(gap>=30*24*3600*1000)segs.push([dates[i]]);
+    else segs[segs.length-1].push(dates[i]);
+  }
+  return segs.map((seg,i)=>{
+    const jst=new Date(new Date(seg[0]).getTime()+9*3600*1000);
+    return {id:'p'+i,label:jst.getUTCFullYear()+'年'+(jst.getUTCMonth()+1)+'月期',start:seg[0],end:i+1<segs.length?segs[i+1][0]:null};
+  });
+}
+
+// レコードが選択中の期間に入るか (created_at で判定)
+function evalInPeriod(e,periodId){
+  const p=(S.periods||[]).find(x=>x.id===periodId);
+  if(!p)return true;
+  if(!e||!e.created_at)return false;
+  const t=new Date(e.created_at);
+  return t>=new Date(p.start)&&(!p.end||t<new Date(p.end));
+}
+
 function computeStaffRadar(staffId,periodId){
   let allEvals=S.evals.filter(e=>
     e.target_staff_id===staffId &&
-    (!periodId||e.period_id===periodId)
+    (!periodId||evalInPeriod(e,periodId))
   );
   // 査定ラウンド絞り込み: 'latest'=最新ラウンドのみ / 'prev'=前ラウンドのみ / 'all'=全期間
-  if(S.evalRound==='latest'){
+  if(!periodId&&S.evalRound==='latest'){
     const rs=latestRoundStart(S.evals);
     if(rs)allEvals=allEvals.filter(e=>e.created_at&&new Date(e.created_at)>=rs);
-  }else if(S.evalRound==='prev'){
+  }else if(!periodId&&S.evalRound==='prev'){
     const pr=prevRoundRange(S.evals);
     if(pr)allEvals=allEvals.filter(e=>{if(!e.created_at)return false;const t=new Date(e.created_at);return t>=pr.start&&t<pr.end;});
   }
@@ -275,7 +300,7 @@ function computeStaffRadar(staffId,periodId){
   // 追加能力(特殊能力タブ)の補正も加算
   const myAbilities=(S.abilities||[]).filter(a=>
     a.target_staff_id===staffId &&
-    (!periodId||!a.period_id||a.period_id===periodId)
+    (!periodId||evalInPeriod(a,periodId))
   );
   const abilityScore=myAbilities.reduce((s,a)=>s+Number(a.score||0),0);
 
@@ -428,8 +453,8 @@ async function loadAll(){
     S.evals=evalsR.data||[];
     S.scores=scoresR.data||[];
     S.evalTraits=evalTraitsR.data||[];
-    // 期間は今は使わないので空
-    S.periods=[];
+    // 期間は評価の作成日から自動生成 (例: 2026年6月期)
+    S.periods=buildPeriods(S.evals);
   }catch(e){
     console.error('loadAll error',e);
     showToast('読み込みエラー: '+e.message,true);
@@ -1274,7 +1299,7 @@ function renderRadarCards(){
     staffData.forEach(d=>{
       // 特殊能力: S.abilitiesから取得 (employee_special_abilitiesテーブル)
       const myAbilities=(S.abilities||[]).filter(a=>
-        a.target_staff_id===d.member.id&&(!S.periodId||a.period_id===S.periodId)
+        a.target_staff_id===d.member.id&&(!S.periodId||evalInPeriod(a,S.periodId))
       );
       const traitBadges=myAbilities.map(a=>({label:a.label,score:Number(a.score||0)}));
       const ss=getStaffStores(d.member.id);
@@ -1285,7 +1310,7 @@ function renderRadarCards(){
       const rankColor=rankInfo.color;
       const goal=d.member.note||'';
       const isOpen=S.expandedStaffId===d.member.id;
-      const myAllEvals=S.evals.filter(e=>e.target_staff_id===d.member.id&&(!S.periodId||e.period_id===S.periodId));
+      const myAllEvals=S.evals.filter(e=>e.target_staff_id===d.member.id&&(!S.periodId||evalInPeriod(e,S.periodId)));
 
       html+=`<div style="border:2.5px solid #1e293b;border-radius:14px;overflow:hidden;background:#fff;box-shadow:0 4px 0 #1e293b;display:flex;flex-direction:column;cursor:pointer" onclick="S.expandedStaffId='${isOpen?'':d.member.id}';render()">
 
@@ -1339,7 +1364,7 @@ function renderRadarCards(){
           ${renderRadarSvg(axisLabels,[{axes:d.axes,color:d.color,thickness:3}],280)}
           <div style="margin-top:4px;font-size:9px;color:#64748b;text-align:center;font-weight:700">${(()=>{
             const cnts={self:0,staff:0,parttime:0,admin:0};
-            S.evals.filter(e=>e.target_staff_id===d.member.id&&(!S.periodId||e.period_id===S.periodId)).forEach(e=>cnts[e.evaluation_type]=(cnts[e.evaluation_type]||0)+1);
+            S.evals.filter(e=>e.target_staff_id===d.member.id&&(!S.periodId||evalInPeriod(e,S.periodId))).forEach(e=>cnts[e.evaluation_type]=(cnts[e.evaluation_type]||0)+1);
             const parts=[];
             if(cnts.self)parts.push(`自己${cnts.self}件`);
             if(cnts.staff)parts.push(`社員さん${cnts.staff}件`);
@@ -2629,10 +2654,10 @@ function renderAdmin(){
   const origin=location.origin+location.pathname;
   const targetStaff=S.staff.find(m=>m.id===S.targetStaffId);
   const targetPeriod=S.periods.find(p=>p.id===S.periodId);
-  const filteredEvals=S.evals.filter(e=>(!S.targetStaffId||e.target_staff_id===S.targetStaffId)&&(!S.periodId||e.period_id===S.periodId));
+  const filteredEvals=S.evals.filter(e=>(!S.targetStaffId||e.target_staff_id===S.targetStaffId)&&(!S.periodId||evalInPeriod(e,S.periodId)));
   const evalIds=filteredEvals.map(e=>e.id);
   const filteredScores=S.scores.filter(s=>evalIds.includes(s.evaluation_id));
-  const filteredAbilities=S.abilities.filter(a=>(!S.targetStaffId||a.target_staff_id===S.targetStaffId)&&(!S.periodId||a.period_id===S.periodId));
+  const filteredAbilities=S.abilities.filter(a=>(!S.targetStaffId||a.target_staff_id===S.targetStaffId)&&(!S.periodId||evalInPeriod(a,S.periodId)));
   const byType={self:[],staff:[],parttime:[]};
   filteredEvals.forEach(e=>{if(byType[e.evaluation_type])byType[e.evaluation_type].push(e);});
 
