@@ -95,10 +95,11 @@ let S={
   newQualification:{name:'',score:0},
   qualTargetStaffId:'',
   partnoteStoreFilter:'', // 一言タブの店舗フィルタ
+  partnotePeriodFilter:'', // 一言タブの期間フィルタ (''=全期間 / '開始日_終了日' / '__none__')
   leaderItems:[], // 責任者資質の質問項目
   leaderEvaluatorStoreFilter:'', // 責任者アンケート評価者選択の店舗フィルタ
   // 店舗実績入力用
-  storePerf:{storeId:'',values:{}}, // {storeId, values:{itemId:score}}
+  storePerf:{storeId:'',values:{},periodKey:''}, // {storeId, values:{itemId:score}, periodKey:'開始日_終了日'}
   newStore:{name:'',color:'#e0f2fe'},
   storeSectionOpen:false,
   storeTargetStaffId:'',
@@ -194,29 +195,125 @@ function prevRoundRange(evals){
   return {start:new Date(prev[0]),end:new Date(latest[0])};
 }
 
-// 期間: 評価の作成日を30日以上の空白で区切って期を自動生成する (period_id は使われていないため日付で判定)
-function buildPeriods(evals){
-  const dates=[...new Set((evals||[]).map(e=>e.created_at).filter(Boolean))].sort();
-  if(!dates.length)return [];
-  const segs=[[dates[0]]];
-  for(let i=1;i<dates.length;i++){
-    const gap=new Date(dates[i])-new Date(dates[i-1]);
-    if(gap>=30*24*3600*1000)segs.push([dates[i]]);
-    else segs[segs.length-1].push(dates[i]);
-  }
-  return segs.map((seg,i)=>{
-    const jst=new Date(new Date(seg[0]).getTime()+9*3600*1000);
-    return {id:'p'+i,label:jst.getUTCFullYear()+'年'+(jst.getUTCMonth()+1)+'月期',start:seg[0],end:i+1<segs.length?segs[i+1][0]:null};
-  });
+// =============================================================
+// 査定期間 (開始日～終了日) の管理
+// 期間は「2026年6月1日～2026年11月30日」のように日付で表す。
+// 各レコードには period_start / period_end (date) を保存し、
+// 同じ開始日・終了日の組を1つの期間としてまとめる。
+// period_start / period_end が無い旧データは「期間未設定」として扱う。
+// =============================================================
+function fmtDateJP(ymd){
+  if(!ymd)return '';
+  const p=String(ymd).slice(0,10).split('-');
+  if(p.length!==3)return String(ymd);
+  return Number(p[0])+'年'+Number(p[1])+'月'+Number(p[2])+'日';
 }
-
-// レコードが選択中の期間に入るか (created_at で判定)
+function periodLabel(start,end){
+  if(!start||!end)return '期間未設定';
+  return fmtDateJP(start)+'～'+fmtDateJP(end);
+}
+function periodKeyOf(start,end){return (start&&end)?start+'_'+end:'__none__';}
+function parsePeriodKey(key){
+  if(!key||key==='__none__')return null;
+  const p=key.split('_');
+  return (p.length===2)?{start:p[0],end:p[1]}:null;
+}
+// 日付が属する半期の査定期間を返す (6/1～11/30 / 12/1～翌5/31)
+function halfYearPeriodContaining(d){
+  const y=d.getFullYear(),m=d.getMonth()+1;
+  if(m>=6&&m<=11)return{start:y+'-06-01',end:y+'-11-30'};
+  if(m===12)return{start:y+'-12-01',end:(y+1)+'-05-31'};
+  return{start:(y-1)+'-12-01',end:y+'-05-31'};
+}
+// 「今の査定期間」の既定値。
+// 査定は期間終了直後 (12月・6月) に行われる想定のため、
+// 前の期間が終わって31日以内なら、その終わったばかりの期間を返す。
+function defaultAssessmentPeriod(now){
+  const d=now||new Date();
+  const cur=halfYearPeriodContaining(d);
+  const curStart=new Date(cur.start+'T00:00:00');
+  const prevEnd=new Date(curStart.getTime()-24*3600*1000);
+  if(d-prevEnd<=31*24*3600*1000){
+    return halfYearPeriodContaining(prevEnd);
+  }
+  return cur;
+}
+// 店舗実績入力の期間選択肢 (半期ごと、新しい順)
+function standardPeriodOptions(){
+  const list=[];
+  const now=new Date();
+  let cursor=new Date(now.getFullYear()-3,now.getMonth(),1);
+  const limit=new Date(now.getFullYear()+1,now.getMonth(),1);
+  const seen=new Set();
+  while(cursor<=limit){
+    const p=halfYearPeriodContaining(cursor);
+    const key=periodKeyOf(p.start,p.end);
+    if(!seen.has(key)){seen.add(key);list.push({id:key,start:p.start,end:p.end,label:periodLabel(p.start,p.end)});}
+    cursor=new Date(cursor.getFullYear(),cursor.getMonth()+6,1);
+  }
+  return list.reverse();
+}
+// データに存在する期間の一覧を作る (旧データがあれば「期間未設定」も含める)
+function buildPeriods(evals,abilities){
+  const map=new Map();
+  let hasLegacy=false;
+  const scan=rows=>{(rows||[]).forEach(r=>{
+    if(r.period_start&&r.period_end){
+      const key=periodKeyOf(r.period_start,r.period_end);
+      if(!map.has(key))map.set(key,{id:key,start:r.period_start,end:r.period_end,label:periodLabel(r.period_start,r.period_end)});
+    }else{
+      hasLegacy=true;
+    }
+  });};
+  scan(evals);
+  scan(abilities);
+  const periods=[...map.values()].sort((a,b)=>a.start<b.start?-1:(a.start>b.start?1:0));
+  if(hasLegacy)periods.push({id:'__none__',start:null,end:null,label:'期間未設定（旧データ）'});
+  return periods;
+}
+// レコードが選択中の期間に入るか (period_start / period_end で判定)
 function evalInPeriod(e,periodId){
+  if(!periodId)return true;
   const p=(S.periods||[]).find(x=>x.id===periodId);
   if(!p)return true;
-  if(!e||!e.created_at)return false;
-  const t=new Date(e.created_at);
-  return t>=new Date(p.start)&&(!p.end||t<new Date(p.end));
+  if(p.id==='__none__')return !(e&&e.period_start&&e.period_end);
+  return !!(e&&e.period_start===p.start&&e.period_end===p.end);
+}
+// レコードの期間表示 (無ければ「期間未設定」)
+function recordPeriodLabel(r){
+  return (r&&r.period_start&&r.period_end)?periodLabel(r.period_start,r.period_end):'期間未設定';
+}
+// period_start / period_end カラムがDBに追加済みか
+// (select('*') の結果にキーが含まれるかで判定。データが無い場合は追加済みとみなす)
+function hasPeriodColumns(rows){
+  if(!rows||rows.length===0)return true;
+  return 'period_start' in rows[0];
+}
+function isMissingPeriodColumnError(err){
+  if(!err)return false;
+  const m=((err.message||'')+' '+(err.details||'')).toLowerCase();
+  return m.includes('period_start')||m.includes('period_end');
+}
+// 期間付きで insert する。カラム未追加のDBでは期間なしで再試行し、
+// 保存自体は失敗させない (その場合 res.periodDropped=true)。
+async function insertWithPeriod(table,rows,opts){
+  opts=opts||{};
+  const run=async(rs)=>{
+    let q=sb.from(table).insert(rs);
+    if(opts.select||opts.single)q=q.select();
+    if(opts.single)q=q.single();
+    return await q;
+  };
+  let res=await run(rows);
+  if(res.error&&isMissingPeriodColumnError(res.error)&&rows.some(r=>'period_start' in r)){
+    const stripped=rows.map(r=>{const c={...r};delete c.period_start;delete c.period_end;return c;});
+    res=await run(stripped);
+    if(!res.error)res.periodDropped=true;
+  }
+  return res;
+}
+function periodFields(period){
+  return period?{period_start:period.start,period_end:period.end}:{};
 }
 
 function computeStaffRadar(staffId,periodId){
@@ -453,8 +550,8 @@ async function loadAll(){
     S.evals=evalsR.data||[];
     S.scores=scoresR.data||[];
     S.evalTraits=evalTraitsR.data||[];
-    // 期間は評価の作成日から自動生成 (例: 2026年6月期)
-    S.periods=buildPeriods(S.evals);
+    // 期間は各レコードの period_start / period_end から一覧化する
+    S.periods=buildPeriods(S.evals,S.abilities);
   }catch(e){
     console.error('loadAll error',e);
     showToast('読み込みエラー: '+e.message,true);
@@ -482,8 +579,9 @@ async function submitEval(){
       target_staff_id:S.form.targetStaffId,
       evaluation_type:type,
       average_score:avg,total_score:total,trait_score:tScore,rank,
+      ...periodFields(defaultAssessmentPeriod()),
     };
-    const ins=await sb.from('employee_evaluations').insert(row).select().single();
+    const ins=await insertWithPeriod('employee_evaluations',[row],{single:true});
     if(ins.error)throw ins.error;
     const items=itemsForMode(type);
     const scoreRows=items.filter(it=>(vals[it.id]||0)>0).map(it=>({
@@ -628,13 +726,14 @@ async function addAbility(){
   let sc=Number(S.newAbility.score||0);
   if(sc<-5)sc=-5;if(sc>5)sc=5;sc=Math.round(sc);
   try{
-    await sb.from('employee_special_abilities').insert({
+    await insertWithPeriod('employee_special_abilities',[{
       target_staff_id:S.targetStaffId,
       period_id:null,
       label:l,
       note:S.newAbility.note.trim()||null,
-      score:sc
-    });
+      score:sc,
+      ...periodFields(parsePeriodKey(S.periodId)||defaultAssessmentPeriod())
+    }]);
     S.newAbility={label:'',note:'',score:0};
     showToast('追加しました');await loadAll();
   }catch(e){showToast('追加エラー: '+e.message,true);}
@@ -652,12 +751,14 @@ async function delEval(id){
   showToast('削除しました');await loadAll();
 }
 
-// 店舗実績の保存
+// 店舗実績の保存 (期間ごとに保存し、上書きは同じ期間内のみ)
 async function saveStorePerf(){
   const storeId=S.storePerf.storeId;
   if(!storeId){showToast('店舗が選択されていません',true);return;}
   const store=S.stores.find(s=>s.id===storeId);
   if(!store){showToast('店舗が見つかりません',true);return;}
+  const period=parsePeriodKey(S.storePerf.periodKey)||defaultAssessmentPeriod();
+  const pLabel=periodLabel(period.start,period.end);
 
   // 採点項目: 本部採点(admin)セクションの項目
   const adminSections=S.sections.filter(s=>s.evaluator==='admin');
@@ -668,11 +769,16 @@ async function saveStorePerf(){
 
   if(adminItems.length===0){showToast('店舗実績の評価項目がありません',true);return;}
 
-  // 入力値: ユーザーが選んだ値 or 前回値 or 0
+  // この店舗の保存済み店舗実績を、同じ期間のものと期間未設定(旧データ)に分ける
+  const storeAdminEvals=S.evals.filter(e=>e.evaluation_type==='admin'&&e.target_store_id===storeId);
+  const samePeriodEvals=storeAdminEvals.filter(e=>e.period_start===period.start&&e.period_end===period.end)
+    .sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));
+  const legacyEvals=storeAdminEvals.filter(e=>!(e.period_start&&e.period_end));
+
+  // 入力値: ユーザーが選んだ値 or 同じ期間の保存済み値 or 0
   const lastScores={};
-  const adminEvals=S.evals.filter(e=>e.evaluation_type==='admin'&&e.target_store_id===storeId).sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));
-  if(adminEvals[0]){
-    S.scores.filter(s=>s.evaluation_id===adminEvals[0].id).forEach(s=>{
+  if(samePeriodEvals[0]){
+    S.scores.filter(s=>s.evaluation_id===samePeriodEvals[0].id).forEach(s=>{
       lastScores[s.item_id||s.item_key]=s.score;
     });
   }
@@ -686,37 +792,45 @@ async function saveStorePerf(){
   const filledCount=Object.keys(finalValues).length;
   if(filledCount===0){showToast('少なくとも1項目は採点してください',true);return;}
 
-  if(!confirm(`「${store.name}」の店舗実績を保存しますか?\n(${filledCount}/${adminItems.length}項目)\n\nこの店舗に所属する${S.staffStores.filter(ss=>ss.store_id===storeId).length}人のスタッフのレーダーチャートに反映されます。`))return;
+  const memberIds=S.staffStores.filter(ss=>ss.store_id===storeId).map(ss=>ss.staff_id);
+  let confirmMsg=`「${store.name}」の店舗実績を保存しますか?\n期間: ${pLabel}\n(${filledCount}/${adminItems.length}項目)\n\nこの店舗に所属する${memberIds.length}人のスタッフのレーダーチャートに反映されます。`;
+  if(samePeriodEvals.length>0)confirmMsg+=`\n\n※同じ期間の保存済みデータは上書きされます。他の期間のデータはそのまま残ります。`;
+  if(legacyEvals.length>0)confirmMsg+=`\n\n※期間未設定の旧データが残っています。集計の「全期間」では合算されるため、不要なら「📨 送信履歴」から削除してください。`;
+  if(!confirm(confirmMsg))return;
 
   const filledItems=adminItems.filter(it=>finalValues[it.id]>0);
   const sum=filledItems.reduce((a,it)=>a+finalValues[it.id],0);
   const avg=sum/filledItems.length;
 
   try{
-    // 既存の店舗実績データを削除(同じ店舗の古いやつ)
-    if(adminEvals.length>0){
-      const oldIds=adminEvals.map(e=>e.id);
-      await sb.from('employee_evaluations').delete().in('id',oldIds);
-    }
-
-    // この店舗に所属するスタッフ全員に同じ点数で評価データを作成
-    const memberIds=S.staffStores.filter(ss=>ss.store_id===storeId).map(ss=>ss.staff_id);
     if(memberIds.length===0){
       showToast('この店舗に紐付いたスタッフがいません',true);
       return;
     }
 
-    // 店舗単位の評価1件 + スタッフごとの評価N件
+    // 上書き対象は「同じ店舗・同じ期間」の既存データだけ。
+    // 期間カラム未追加のDBでは期間を区別できないため、従来どおり
+    // この店舗の店舗実績を置き換える (期間は保存されない)。
+    const periodColsReady=hasPeriodColumns(S.evals);
+    const overwriteEvals=periodColsReady?samePeriodEvals:storeAdminEvals;
+    if(overwriteEvals.length>0){
+      const oldIds=overwriteEvals.map(e=>e.id);
+      const del=await sb.from('employee_evaluations').delete().in('id',oldIds);
+      if(del.error)throw del.error;
+    }
+
+    // この店舗に所属するスタッフ全員に同じ点数で評価データを作成
     const insertRows=memberIds.map(staffId=>({
       target_staff_id:staffId,
       target_store_id:storeId,
       evaluation_type:'admin',
       average_score:avg,
       total_score:sum,
-      trait_score:0
+      trait_score:0,
+      ...periodFields(period)
     }));
 
-    const ins=await sb.from('employee_evaluations').insert(insertRows).select();
+    const ins=await insertWithPeriod('employee_evaluations',insertRows,{select:true});
     if(ins.error)throw ins.error;
 
     // 各評価に対してスコアレコードを作成
@@ -731,8 +845,12 @@ async function saveStorePerf(){
       if(sc.error)throw sc.error;
     }
 
-    showToast(`${store.name} の店舗実績を保存しました ✅(${memberIds.length}人に反映)`);
-    S.storePerf={storeId:storeId,values:{}};
+    if(ins.periodDropped){
+      showToast(`${store.name} の店舗実績を保存しましたが、期間カラム未追加のため期間は保存されていません`,true);
+    }else{
+      showToast(`${store.name} の店舗実績を保存しました ✅(${pLabel} / ${memberIds.length}人に反映)`);
+    }
+    S.storePerf={storeId:storeId,values:{},periodKey:periodKeyOf(period.start,period.end)};
     await loadAll();
   }catch(e){
     console.error('saveStorePerf error:',e);
@@ -807,13 +925,14 @@ async function toggleStaffAbility(staffId, abilityName, score){
     if(existing){
       await sb.from('employee_special_abilities').delete().eq('id',existing.id);
     }else{
-      await sb.from('employee_special_abilities').insert({
+      await insertWithPeriod('employee_special_abilities',[{
         target_staff_id:staffId,
         period_id:null,
         label:abilityName,
         note:null,
-        score:Number(score)||0
-      });
+        score:Number(score)||0,
+        ...periodFields(parsePeriodKey(S.periodId)||defaultAssessmentPeriod())
+      }]);
     }
     await loadAll();
   }catch(e){showToast('更新エラー: '+e.message,true);}
@@ -979,13 +1098,14 @@ async function doSubmitLeaderEval(){
       if(filled.length===0)continue;
       const sum=filled.reduce((a,i)=>a+myValues[i.id],0);
       const avg=sum/filled.length;
-      const {data:evIns,error:e1}=await sb.from('employee_evaluations').insert({
+      const {data:evIns,error:e1}=await insertWithPeriod('employee_evaluations',[{
         target_staff_id:c.id,
         evaluation_type:'leader',
         average_score:avg,
         total_score:sum,
-        trait_score:0
-      }).select().single();
+        trait_score:0,
+        ...periodFields(defaultAssessmentPeriod())
+      }],{single:true});
       if(e1)throw e1;
       const scoreRows=filled.map(i=>({evaluation_id:evIns.id,item_id:i.id,score:myValues[i.id]}));
       const sc=await sb.from('employee_evaluation_scores').insert(scoreRows);
@@ -1213,7 +1333,14 @@ function renderViewMode(){
       </div>
     </div>
     <div style="margin-top:8px">
-      <div style="font-size:11px;font-weight:900;color:#64748b;margin-bottom:4px">🗓 対象ラウンド</div>
+      <div style="font-size:11px;font-weight:900;color:#64748b;margin-bottom:4px">📅 期間</div>
+      <select onchange="S.periodId=this.value;render()">
+        <option value="">— 全期間 —</option>
+        ${S.periods.map(p=>`<option value="${p.id}" ${S.periodId===p.id?'selected':''}>${p.label}</option>`).join('')}
+      </select>
+    </div>
+    <div style="margin-top:8px">
+      <div style="font-size:11px;font-weight:900;color:#64748b;margin-bottom:4px">🗓 対象ラウンド（期間が「全期間」のとき）</div>
       <select onchange="S.evalRound=this.value;render()">
         <option value="latest" ${S.evalRound==='latest'?'selected':''}>最新ラウンド(今期)のみ</option>
         <option value="prev" ${S.evalRound==='prev'?'selected':''}>前ラウンド(前期)のみ</option>
@@ -2127,13 +2254,14 @@ async function doSubmitCombined(){
     if(selfFilled.length>0){
       const sum=selfFilled.reduce((a,i)=>a+S.form.values[i.id],0);
       const avg=sum/selfFilled.length;
-      const {data:evIns,error:e1}=await sb.from('employee_evaluations').insert({
+      const {data:evIns,error:e1}=await insertWithPeriod('employee_evaluations',[{
         target_staff_id:reviewer.id,
         evaluation_type:'self',
         average_score:avg,
         total_score:sum,
-        trait_score:0
-      }).select().single();
+        trait_score:0,
+        ...periodFields(defaultAssessmentPeriod())
+      }],{single:true});
       if(e1)throw e1;
       const evalId=evIns.id;
       const scoreRows=selfFilled.map(i=>({evaluation_id:evalId,item_id:i.id,score:S.form.values[i.id]}));
@@ -2149,13 +2277,14 @@ async function doSubmitCombined(){
       if(filled.length===0)continue;
       const sum=filled.reduce((a,i)=>a+myValues[i.id],0);
       const avg=sum/filled.length;
-      const {data:evIns,error:e1}=await sb.from('employee_evaluations').insert({
+      const {data:evIns,error:e1}=await insertWithPeriod('employee_evaluations',[{
         target_staff_id:t.id,
         evaluation_type:'staff',
         average_score:avg,
         total_score:sum,
-        trait_score:0
-      }).select().single();
+        trait_score:0,
+        ...periodFields(defaultAssessmentPeriod())
+      }],{single:true});
       if(e1)throw e1;
       const evalId=evIns.id;
       const scoreRows=filled.map(i=>({evaluation_id:evalId,item_id:i.id,score:myValues[i.id]}));
@@ -2497,13 +2626,14 @@ async function doSubmitAllSteps(){
     if(type==='staff'&&reviewer&&selfFilled.length>0){
       const sum=selfFilled.reduce((a,i)=>a+S.form.values[i.id],0);
       const avg=sum/selfFilled.length;
-      const {data:evIns,error:e1}=await sb.from('employee_evaluations').insert({
+      const {data:evIns,error:e1}=await insertWithPeriod('employee_evaluations',[{
         target_staff_id:reviewer.id,
         evaluation_type:'self',
         average_score:avg,
         total_score:sum,
-        trait_score:0
-      }).select().single();
+        trait_score:0,
+        ...periodFields(defaultAssessmentPeriod())
+      }],{single:true});
       if(e1)throw e1;
       const evalId=evIns.id;
       const scoreRows=selfFilled.map(i=>({evaluation_id:evalId,item_id:i.id,score:S.form.values[i.id]}));
@@ -2519,13 +2649,14 @@ async function doSubmitAllSteps(){
       if(filled.length===0)continue;
       const sum=filled.reduce((a,i)=>a+myValues[i.id],0);
       const avg=sum/filled.length;
-      const {data:evIns,error:e1}=await sb.from('employee_evaluations').insert({
+      const {data:evIns,error:e1}=await insertWithPeriod('employee_evaluations',[{
         target_staff_id:t.id,
         evaluation_type:type,
         average_score:avg,
         total_score:sum,
-        trait_score:0
-      }).select().single();
+        trait_score:0,
+        ...periodFields(defaultAssessmentPeriod())
+      }],{single:true});
       if(e1)throw e1;
       const evalId=evIns.id;
       const scoreRows=filled.map(i=>({evaluation_id:evalId,item_id:i.id,score:myValues[i.id]}));
@@ -2538,10 +2669,11 @@ async function doSubmitAllSteps(){
     if(type==='parttime'){
       const msg=(S.batchForm.message||'').trim();
       if(msg){
-        await sb.from('employee_partnotes').insert({
+        await insertWithPeriod('employee_partnotes',[{
           message:msg,
-          store_id:S.urlStoreId||null
-        });
+          store_id:S.urlStoreId||null,
+          ...periodFields(defaultAssessmentPeriod())
+        }]);
       }
     }
 
@@ -2754,13 +2886,27 @@ function renderAdmin(){
     const sortedStores=[...S.stores].sort((a,b)=>(a.sort_order||0)-(b.sort_order||0));
     const selectedStore=S.stores.find(s=>s.id===S.storePerf.storeId);
 
-    // 選択中の店舗の前回スコアを取得(target_store_id列はないため、別の方法で識別)
-    // ここでは employee_evaluations の evaluation_type='admin' + 直近を探す
+    // 対象期間 (未選択なら今の査定期間を既定にする)
+    const periodOptions=standardPeriodOptions();
+    if(!S.storePerf.periodKey){
+      const dp=defaultAssessmentPeriod();
+      S.storePerf.periodKey=periodKeyOf(dp.start,dp.end);
+    }
+    const selectedPeriod=parsePeriodKey(S.storePerf.periodKey)||defaultAssessmentPeriod();
+    const selectedPeriodLabel=periodLabel(selectedPeriod.start,selectedPeriod.end);
+
+    // 選択中の店舗・期間の保存済みスコアを取得
     let lastEvalScores={};
+    let savedPeriodKeys=[];
+    let hasLegacyStorePerf=false;
     if(selectedStore){
-      const adminEvals=S.evals.filter(e=>e.evaluation_type==='admin'&&e.target_store_id===selectedStore.id).sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));
-      if(adminEvals[0]){
-        const lastEvalId=adminEvals[0].id;
+      const adminEvals=S.evals.filter(e=>e.evaluation_type==='admin'&&e.target_store_id===selectedStore.id);
+      savedPeriodKeys=[...new Set(adminEvals.filter(e=>e.period_start&&e.period_end).map(e=>periodKeyOf(e.period_start,e.period_end)))].sort().reverse();
+      hasLegacyStorePerf=adminEvals.some(e=>!(e.period_start&&e.period_end));
+      const samePeriodEvals=adminEvals.filter(e=>e.period_start===selectedPeriod.start&&e.period_end===selectedPeriod.end)
+        .sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));
+      if(samePeriodEvals[0]){
+        const lastEvalId=samePeriodEvals[0].id;
         S.scores.filter(s=>s.evaluation_id===lastEvalId).forEach(s=>{
           lastEvalScores[s.item_id||s.item_key]=s.score;
         });
@@ -2777,13 +2923,20 @@ function renderAdmin(){
         ${helpBlock('storeperf',`<div style="background:#fed7aa;border:1.5px solid #c2410c;border-radius:10px;padding:10px 12px;margin-bottom:14px;font-size:12px;font-weight:700;color:#7c2d12;line-height:1.6">
           💡 店舗実績(売上目標達成率・客単価など)を本部から採点します。<br>
           📊 入力した点数は、その店舗に所属する全スタッフのレーダーチャートの「店舗実績評価」軸に反映されます。<br>
-          📅 入力するたびに最新データが上書きされます(履歴は「📨 送信履歴」で確認可)。
+          📅 期間ごとに保存されます。同じ期間で保存し直すとその期間だけ上書きされ、他の期間のデータは残ります。
         </div>`)}
 
         ${sortedStores.length===0?`<div style="background:#fef9c3;border:1.5px solid #ca8a04;border-radius:10px;padding:14px;text-align:center;color:#713f12;font-size:13px;font-weight:700">先に「🏢👥 店舗・スタッフ管理」タブで店舗を登録してください</div>`:''}
         ${adminItems.length===0?`<div style="background:#fee2e2;border:1.5px solid #dc2626;border-radius:10px;padding:14px;text-align:center;color:#7f1d1d;font-size:13px;font-weight:700;margin-top:10px">⚠️ 店舗実績用の評価項目(本部採点)がありません。「📝 評価項目」タブで「店舗実績評価」セクションに項目を追加してください。</div>`:''}
 
         ${sortedStores.length>0&&adminItems.length>0?`
+        <div style="margin-bottom:14px">
+          <div style="font-size:12px;font-weight:900;color:#475569;margin-bottom:6px">📅 対象期間を選択</div>
+          <select onchange="S.storePerf.periodKey=this.value;S.storePerf.values={};render()" style="font-size:14px">
+            ${periodOptions.map(p=>`<option value="${p.id}" ${S.storePerf.periodKey===p.id?'selected':''}>${p.label}</option>`).join('')}
+          </select>
+        </div>
+
         <div style="margin-bottom:14px">
           <div style="font-size:12px;font-weight:900;color:#475569;margin-bottom:6px">対象店舗を選択</div>
           <select onchange="S.storePerf.storeId=this.value;S.storePerf.values={};render()" style="font-size:14px">
@@ -2803,7 +2956,12 @@ function renderAdmin(){
             <span style="font-size:11px;font-weight:700;color:#475569">${S.staffStores.filter(ss=>ss.store_id===selectedStore.id).length}人のスタッフに反映</span>
           </div>
 
-          ${Object.keys(lastEvalScores).length>0?`<div style="background:#fff;border:1.5px solid #cbd5e1;border-radius:8px;padding:8px 10px;margin-bottom:10px;font-size:11px;font-weight:700;color:#475569">📅 前回入力した点数を表示中。変更したい項目だけ選び直して保存してください。</div>`:''}
+          <div style="background:#fff;border:1.5px solid #cbd5e1;border-radius:8px;padding:8px 10px;margin-bottom:10px;font-size:11px;font-weight:700;color:#475569;line-height:1.7">
+            📅 対象期間: <strong style="color:#0f172a">${selectedPeriodLabel}</strong><br>
+            ${Object.keys(lastEvalScores).length>0?'この期間の保存済み点数を表示中。変更したい項目だけ選び直して保存してください（同じ期間だけ上書きされます）。':'この期間の店舗実績はまだ入力されていません。'}
+            ${savedPeriodKeys.length>0?`<br>保存済みの期間: ${savedPeriodKeys.map(k=>{const p=parsePeriodKey(k);return`<button onclick="S.storePerf.periodKey='${k}';S.storePerf.values={};render()" style="border:1.5px solid ${k===S.storePerf.periodKey?'#1e293b':'#cbd5e1'};background:${k===S.storePerf.periodKey?'#fde047':'#fff'};color:#0f172a;border-radius:6px;padding:2px 8px;font-size:11px;font-weight:900;cursor:pointer;font-family:inherit;margin:2px 2px 0 0">${periodLabel(p.start,p.end)}</button>`;}).join('')}`:''}
+            ${hasLegacyStorePerf?'<br>※期間未設定の旧データがあります（集計の「全期間」では合算されます）。':''}
+          </div>
 
           ${adminItems.map((it,idx)=>{
             const v=S.storePerf.values[it.id]!==undefined?S.storePerf.values[it.id]:(lastEvalScores[it.id]||0);
@@ -2905,9 +3063,9 @@ function renderAdmin(){
   if(S.tab==='history'){
     // 評価データの一覧表示+削除機能
     const sortedEvals=[...S.evals].sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));
-    const typeColor={self:'#475569',staff:'#9d174d',parttime:'#166534'};
-    const typeLabel={self:'🧑 自己評価',staff:'👥 社員さん評価',parttime:'🎓 アルバイトさん評価'};
-    const typeBg={self:'#f1f5f9',staff:'#fce7f3',parttime:'#dcfce7'};
+    const typeColor={self:'#475569',staff:'#9d174d',parttime:'#166534',admin:'#9a3412',leader:'#713f12'};
+    const typeLabel={self:'🧑 自己評価',staff:'👥 社員さん評価',parttime:'🎓 アルバイトさん評価',admin:'🏢 店舗実績',leader:'👑 責任者アンケート'};
+    const typeBg={self:'#f1f5f9',staff:'#fce7f3',parttime:'#dcfce7',admin:'#ffedd5',leader:'#fef3c7'};
 
     html+=`<div class="card">
       <div style="border-bottom:2px solid #1e293b;padding:10px 14px;font-size:14px;font-weight:900;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
@@ -2941,7 +3099,7 @@ function renderAdmin(){
               <span style="background:${tcolor};color:#fff;border-radius:6px;padding:3px 8px;font-size:10px;font-weight:900;flex:none">${tlabel}</span>
               <div style="flex:1;min-width:140px">
                 <div style="font-size:13px;font-weight:900;color:#0f172a">${targetStaff?targetStaff.name:'(削除済みスタッフ)'}${targetStaff&&targetStaff.position?` <span style="font-size:11px;font-weight:700;color:#64748b">(${targetStaff.position})</span>`:''}</div>
-                <div style="font-size:10px;font-weight:700;color:#64748b;margin-top:1px">📅 ${dateStr} / 平均 ${avg}点 / ${myScores.length}問回答</div>
+                <div style="font-size:10px;font-weight:700;color:#64748b;margin-top:1px">📅 ${dateStr} / 平均 ${avg}点 / ${myScores.length}問回答 / 期間: ${recordPeriodLabel(ev)}</div>
               </div>
               <button class="btn btn-xs btn-ghost" onclick="S.expandedEvalId='${isExpanded?'':ev.id}';render()">${isExpanded?'▼ 閉じる':'▶ 詳細'}</button>
               <button class="btn btn-xs btn-danger" onclick="delEval('${ev.id}')">🗑 削除</button>
@@ -3218,24 +3376,43 @@ function renderAdmin(){
 
   if(S.tab==='partnotes'){
     const allNotes=S.partnotes||[];
+    // 期間フィルタ (一言に保存された period_start / period_end で絞り込む)
+    const notePeriodMap=new Map();
+    let hasLegacyNotes=false;
+    allNotes.forEach(n=>{
+      if(n.period_start&&n.period_end){
+        const key=periodKeyOf(n.period_start,n.period_end);
+        if(!notePeriodMap.has(key))notePeriodMap.set(key,{id:key,start:n.period_start,end:n.period_end,label:periodLabel(n.period_start,n.period_end)});
+      }else{
+        hasLegacyNotes=true;
+      }
+    });
+    const notePeriods=[...notePeriodMap.values()].sort((a,b)=>a.start<b.start?-1:1);
+    if(hasLegacyNotes)notePeriods.push({id:'__none__',label:'期間未設定（旧データ）'});
+    const filterPeriodKey=S.partnotePeriodFilter||'';
+    const periodFilteredNotes=!filterPeriodKey
+      ? allNotes
+      : (filterPeriodKey==='__none__'
+          ? allNotes.filter(n=>!(n.period_start&&n.period_end))
+          : allNotes.filter(n=>periodKeyOf(n.period_start,n.period_end)===filterPeriodKey));
     // 店舗フィルタ
     const filterStoreId=S.partnoteStoreFilter||'';
     const notes=filterStoreId
       ? (filterStoreId==='__none__'
-          ? allNotes.filter(n=>!n.store_id)
-          : allNotes.filter(n=>n.store_id===filterStoreId))
-      : allNotes;
-    // 店舗ごとの件数集計
+          ? periodFilteredNotes.filter(n=>!n.store_id)
+          : periodFilteredNotes.filter(n=>n.store_id===filterStoreId))
+      : periodFilteredNotes;
+    // 店舗ごとの件数集計 (期間フィルタ適用後)
     const countByStore={};
     let countNoStore=0;
-    allNotes.forEach(n=>{
+    periodFilteredNotes.forEach(n=>{
       if(n.store_id)countByStore[n.store_id]=(countByStore[n.store_id]||0)+1;
       else countNoStore++;
     });
 
     html+=`<div class="card">
       <div style="border-bottom:2px solid #1e293b;padding:10px 14px;font-size:14px;font-weight:900;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
-        <span>📝 アルバイトさんからの一言 (${notes.length}件${filterStoreId?`/全${allNotes.length}件`:''})</span>
+        <span>📝 アルバイトさんからの一言 (${notes.length}件${(filterStoreId||filterPeriodKey)?`/全${allNotes.length}件`:''})</span>
         ${helpToggleButton('partnotes')}
       </div>
       <div style="padding:12px">
@@ -3246,6 +3423,13 @@ function renderAdmin(){
         </div>`)}
 
         ${allNotes.length>0?`
+        <div style="margin-bottom:10px">
+          <div style="font-size:11px;font-weight:900;color:#64748b;margin-bottom:4px">📅 期間</div>
+          <select onchange="S.partnotePeriodFilter=this.value;render()">
+            <option value="">— 全期間 —</option>
+            ${notePeriods.map(p=>`<option value="${p.id}" ${filterPeriodKey===p.id?'selected':''}>${p.label}</option>`).join('')}
+          </select>
+        </div>
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px;border-bottom:1.5px dashed #cbd5e1;padding-bottom:10px">
           <button onclick="S.partnoteStoreFilter='';render()" style="border:2px solid ${!filterStoreId?'#1e293b':'#cbd5e1'};background:${!filterStoreId?'#fde047':'#fff'};color:#0f172a;border-radius:8px;padding:5px 12px;font-size:12px;font-weight:900;cursor:pointer;font-family:inherit;${!filterStoreId?'box-shadow:0 2px 0 #1e293b':''}">📋 すべて (${allNotes.length})</button>
           ${S.stores.filter(s=>countByStore[s.id]).map(s=>`<button onclick="S.partnoteStoreFilter='${s.id}';render()" style="border:2px solid ${filterStoreId===s.id?'#1e293b':'#cbd5e1'};background:${filterStoreId===s.id?(s.color||'#e0f2fe'):'#fff'};color:#0f172a;border-radius:8px;padding:5px 12px;font-size:12px;font-weight:900;cursor:pointer;font-family:inherit;${filterStoreId===s.id?'box-shadow:0 2px 0 #1e293b':''}">🏢 ${s.name} (${countByStore[s.id]})</button>`).join('')}
@@ -3259,6 +3443,7 @@ function renderAdmin(){
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                 <div style="font-size:11px;font-weight:900;color:#9a3412">📝 一言 #${notes.length-idx} (匿名)</div>
                 ${noteStore?`<span style="display:inline-flex;align-items:center;gap:3px;font-size:10px;font-weight:900;background:${noteStore.color||'#e0f2fe'};border:1.5px solid #1e293b;border-radius:6px;padding:2px 8px;color:#0f172a">🏢 ${noteStore.name}</span>`:`<span style="font-size:10px;font-weight:700;color:#94a3b8">❓ 店舗未指定</span>`}
+                <span style="display:inline-flex;align-items:center;gap:3px;font-size:10px;font-weight:900;background:#fff;border:1.5px solid #cbd5e1;border-radius:6px;padding:2px 8px;color:#475569">📅 ${recordPeriodLabel(n)}</span>
               </div>
               <div style="font-size:10px;font-weight:700;color:#94a3b8">${new Date(n.created_at).toLocaleString('ja-JP')}</div>
             </div>
