@@ -94,6 +94,8 @@ let S={
   newStaff:{name:'',position:'',note:''},
   newQualification:{name:'',score:0},
   qualTargetStaffId:'',
+  abilityPeriodKey:'', // 能力・資格マスターで紐付けする期間
+  qualPeriodKey:'',    // 資格紐付けする期間
   partnoteStoreFilter:'', // 一言タブの店舗フィルタ
   partnotePeriodFilter:'', // 一言タブの期間フィルタ (''=全期間 / '開始日_終了日' / '__none__')
   leaderItems:[], // 責任者資質の質問項目
@@ -238,20 +240,63 @@ function defaultAssessmentPeriod(now){
   }
   return cur;
 }
-// 店舗実績入力の期間選択肢 (半期ごと、新しい順)
-function standardPeriodOptions(){
-  const list=[];
-  const now=new Date();
-  let cursor=new Date(now.getFullYear()-3,now.getMonth(),1);
-  const limit=new Date(now.getFullYear()+1,now.getMonth(),1);
-  const seen=new Set();
-  while(cursor<=limit){
-    const p=halfYearPeriodContaining(cursor);
-    const key=periodKeyOf(p.start,p.end);
-    if(!seen.has(key)){seen.add(key);list.push({id:key,start:p.start,end:p.end,label:periodLabel(p.start,p.end)});}
-    cursor=new Date(cursor.getFullYear(),cursor.getMonth()+6,1);
+// 入力用 (店舗実績・能力資格の紐付け) の期間選択肢。
+// 記録のない過去期間や未来期間は出さず、
+// 「データが存在する期間」+「直近の査定期間」+「現在の期間」だけを新しい順に出す。
+function inputPeriodOptions(){
+  const map=new Map();
+  const add=(start,end)=>{
+    if(!start||!end)return;
+    const key=periodKeyOf(start,end);
+    if(!map.has(key))map.set(key,{id:key,start:start,end:end,label:periodLabel(start,end)});
+  };
+  (S.periods||[]).forEach(p=>{if(p.id!=='__none__')add(p.start,p.end);});
+  const dp=defaultAssessmentPeriod();add(dp.start,dp.end);
+  const cur=halfYearPeriodContaining(new Date());add(cur.start,cur.end);
+  return [...map.values()].sort((a,b)=>a.start<b.start?1:(a.start>b.start?-1:0));
+}
+// 選択中の期間キーが選択肢に無ければ直近の査定期間に寄せる
+function ensureInputPeriodKey(key){
+  const opts=inputPeriodOptions();
+  if(key&&opts.some(o=>o.id===key))return key;
+  const dp=defaultAssessmentPeriod();
+  return periodKeyOf(dp.start,dp.end);
+}
+// 期間バッジ (レコードの period_start / period_end から。無ければ「期間未設定」)
+function periodBadgeHtml(r){
+  const has=r&&r.period_start&&r.period_end;
+  const label=has?periodLabel(r.period_start,r.period_end):'期間未設定';
+  const style=has
+    ? 'border:1.5px solid #1e40af;background:#dbeafe;color:#1e40af'
+    : 'border:1.5px solid #94a3b8;background:#f1f5f9;color:#64748b';
+  return `<span style="display:inline-flex;align-items:center;gap:3px;font-size:9px;font-weight:900;${style};border-radius:999px;padding:1px 7px;white-space:nowrap">📅 ${label}</span>`;
+}
+// 集計で今表示している評価がどの期間のものか (見出し・カード表示用)
+function summaryPeriodInfo(){
+  if(S.periodId){
+    const p=(S.periods||[]).find(x=>x.id===S.periodId);
+    if(p)return{label:p.label,detail:''};
   }
-  return list.reverse();
+  // 全期間表示: ラウンド絞り込みを反映した上で、実際に含まれる期間を列挙する
+  let evals=S.evals||[];
+  if(S.evalRound==='latest'){
+    const rs=latestRoundStart(evals);
+    if(rs)evals=evals.filter(e=>e.created_at&&new Date(e.created_at)>=rs);
+  }else if(S.evalRound==='prev'){
+    const pr=prevRoundRange(evals);
+    if(pr)evals=evals.filter(e=>{if(!e.created_at)return false;const t=new Date(e.created_at);return t>=pr.start&&t<pr.end;});
+  }
+  const labels=[];let hasLegacy=false;
+  evals.forEach(e=>{
+    if(e.period_start&&e.period_end){
+      const l=periodLabel(e.period_start,e.period_end);
+      if(!labels.includes(l))labels.push(l);
+    }else hasLegacy=true;
+  });
+  labels.sort();
+  const roundLabel=S.evalRound==='latest'?'最新ラウンド（今期）':(S.evalRound==='prev'?'前ラウンド（前期）':'全期間');
+  if(labels.length===0)return{label:hasLegacy?'期間未設定（旧データ）':'—',detail:roundLabel};
+  return{label:labels.join(' / ')+(hasLegacy?' / 期間未設定（旧データ）':''),detail:roundLabel};
 }
 // データに存在する期間の一覧を作る (旧データがあれば「期間未設定」も含める)
 function buildPeriods(evals,abilities){
@@ -402,8 +447,8 @@ function computeStaffRadar(staffId,periodId){
   const abilityScore=myAbilities.reduce((s,a)=>s+Number(a.score||0),0);
 
   const quals=S.staffQualifications
-    .filter(sq=>sq.staff_id===staffId)
-    .map(sq=>S.qualifications.find(q=>q.id===sq.qualification_id))
+    .filter(sq=>sq.staff_id===staffId&&(!periodId||evalInPeriod(sq,periodId)||!(sq.period_start&&sq.period_end)))
+    .map(sq=>{const q=S.qualifications.find(x=>x.id===sq.qualification_id);return q?{...q,_linkPeriodStart:sq.period_start||null,_linkPeriodEnd:sq.period_end||null}:null;})
     .filter(Boolean);
 
   // 資格の点数も補正に加算
@@ -732,7 +777,7 @@ async function addAbility(){
       label:l,
       note:S.newAbility.note.trim()||null,
       score:sc,
-      ...periodFields(parsePeriodKey(S.periodId)||defaultAssessmentPeriod())
+      ...periodFields(parsePeriodKey(ensureInputPeriodKey(S.abilityPeriodKey))||defaultAssessmentPeriod())
     }]);
     S.newAbility={label:'',note:'',score:0};
     showToast('追加しました');await loadAll();
@@ -777,11 +822,12 @@ async function saveStorePerf(){
 
   // 入力値: ユーザーが選んだ値 or 同じ期間の保存済み値 or 0
   const lastScores={};
-  if(samePeriodEvals[0]){
-    S.scores.filter(s=>s.evaluation_id===samePeriodEvals[0].id).forEach(s=>{
-      lastScores[s.item_id||s.item_key]=s.score;
+  samePeriodEvals.forEach(ev=>{
+    S.scores.filter(sc=>sc.evaluation_id===ev.id).forEach(sc=>{
+      const k=sc.item_id||sc.item_key;
+      if(k&&lastScores[k]===undefined&&Number(sc.score)>0)lastScores[k]=Number(sc.score);
     });
-  }
+  });
 
   const finalValues={};
   adminItems.forEach(it=>{
@@ -920,7 +966,8 @@ async function delQualification(id){
 }
 // スタッフへの能力紐付け切替(チェックボックス用)
 async function toggleStaffAbility(staffId, abilityName, score){
-  const existing=(S.abilities||[]).find(a=>a.target_staff_id===staffId&&a.label===abilityName);
+  const period=parsePeriodKey(ensureInputPeriodKey(S.abilityPeriodKey))||defaultAssessmentPeriod();
+  const existing=(S.abilities||[]).find(a=>a.target_staff_id===staffId&&a.label===abilityName&&a.period_start===period.start&&a.period_end===period.end);
   try{
     if(existing){
       await sb.from('employee_special_abilities').delete().eq('id',existing.id);
@@ -931,7 +978,7 @@ async function toggleStaffAbility(staffId, abilityName, score){
         label:abilityName,
         note:null,
         score:Number(score)||0,
-        ...periodFields(parsePeriodKey(S.periodId)||defaultAssessmentPeriod())
+        ...periodFields(period)
       }]);
     }
     await loadAll();
@@ -1164,14 +1211,18 @@ async function clearAssign(reviewerId){
 }
 
 async function toggleStaffQualification(staffId,qualId){
-  console.log('toggleStaffQualification:', {staffId, qualId});
-  const existing=S.staffQualifications.find(x=>x.staff_id===staffId&&x.qualification_id===qualId);
+  const period=parsePeriodKey(ensureInputPeriodKey(S.qualPeriodKey))||defaultAssessmentPeriod();
+  // 期間カラムがある場合は同じ期間の紐付けだけを対象にする。
+  // カラム未追加 (period が付いていない行しか無い) 場合は従来どおり1件を対象にする。
+  const links=S.staffQualifications.filter(x=>x.staff_id===staffId&&x.qualification_id===qualId);
+  const existing=links.find(x=>x.period_start===period.start&&x.period_end===period.end)
+    ||(links.some(x=>x.period_start&&x.period_end)?null:links[0]);
 
   // 楽観的UI更新
   if(existing){
     S.staffQualifications=S.staffQualifications.filter(x=>x.id!==existing.id);
   }else{
-    S.staffQualifications=[...S.staffQualifications,{id:'tmp_'+Date.now(),staff_id:staffId,qualification_id:qualId}];
+    S.staffQualifications=[...S.staffQualifications,{id:'tmp_'+Date.now(),staff_id:staffId,qualification_id:qualId,period_start:period.start,period_end:period.end}];
   }
   render();
 
@@ -1180,7 +1231,7 @@ async function toggleStaffQualification(staffId,qualId){
       const r=await sb.from('employee_staff_qualifications').delete().eq('id',existing.id);
       if(r.error)throw r.error;
     }else{
-      const r=await sb.from('employee_staff_qualifications').insert({staff_id:staffId,qualification_id:qualId});
+      const r=await insertWithPeriod('employee_staff_qualifications',[{staff_id:staffId,qualification_id:qualId,...periodFields(period)}]);
       if(r.error)throw r.error;
     }
     await loadAll();
@@ -1299,6 +1350,7 @@ function renderViewMode(){
           <span style="background:#fff;border:1.5px solid #1e40af;color:#1e40af;border-radius:6px;padding:2px 8px;font-size:10px;font-weight:900">閲覧専用</span>
         </div>
         <div style="font-size:10px;font-weight:700;color:#475569;margin-top:2px">全スタッフの評価結果を確認できます</div>
+        <div style="margin-top:5px;display:flex;align-items:center;gap:5px;flex-wrap:wrap"><span style="font-size:10px;font-weight:900;color:#475569">表示中の期間:</span><span style="display:inline-flex;align-items:center;gap:3px;font-size:11px;font-weight:900;border:1.5px solid #1e40af;background:#dbeafe;color:#1e40af;border-radius:999px;padding:2px 9px">📅 ${summaryPeriodInfo().label}</span>${summaryPeriodInfo().detail?`<span style="font-size:10px;font-weight:700;color:#64748b">（${summaryPeriodInfo().detail}）</span>`:''}</div>
       </div>
       <div style="display:flex;gap:5px;align-items:center">
         <button class="btn btn-ghost btn-sm" onclick="loadAll()">🔄 更新</button>
@@ -1396,6 +1448,11 @@ function renderRadarCards(){
       </div>
     </div>
     <div style="padding:14px">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:12px;background:#eff6ff;border:1.5px solid #1e40af;border-radius:10px;padding:8px 12px">
+        <span style="font-size:11px;font-weight:900;color:#475569">📅 表示中の評価期間</span>
+        <span style="font-size:13px;font-weight:900;color:#1e40af">${summaryPeriodInfo().label}</span>
+        ${summaryPeriodInfo().detail?`<span style="font-size:10px;font-weight:700;color:#64748b">（${summaryPeriodInfo().detail}）</span>`:''}
+      </div>
 
       ${helpBlock('summary',`
       <div style="background:#f8fafc;border:1.5px solid #cbd5e1;border-radius:10px;padding:10px;margin-bottom:14px">
@@ -1428,7 +1485,7 @@ function renderRadarCards(){
       const myAbilities=(S.abilities||[]).filter(a=>
         a.target_staff_id===d.member.id&&(!S.periodId||evalInPeriod(a,S.periodId))
       );
-      const traitBadges=myAbilities.map(a=>({label:a.label,score:Number(a.score||0)}));
+      const traitBadges=myAbilities.map(a=>({label:a.label,score:Number(a.score||0),periodStart:a.period_start||null,periodEnd:a.period_end||null}));
       const ss=getStaffStores(d.member.id);
       const baseScore=d.baseScore||0; // 6軸合計×4 (最大120)
       const totalScore=Math.max(0,Math.round((baseScore+d.traitScore)*10)/10); // 補正点込み
@@ -1455,6 +1512,7 @@ function renderRadarCards(){
               ${ss.length>0?`<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:3px">
                 ${ss.map(s=>`<span style="font-size:10px;font-weight:900;border:1.5px solid #1e293b;border-radius:6px;padding:2px 7px;background:${s.color||'#e0f2fe'};color:#0f172a">🏢 ${s.name}</span>`).join('')}
               </div>`:''}
+              <div style="margin-top:5px"><span style="display:inline-flex;align-items:center;gap:3px;font-size:9px;font-weight:900;border:1.5px solid #1e40af;background:#dbeafe;color:#1e40af;border-radius:999px;padding:1px 7px;white-space:nowrap">📅 ${summaryPeriodInfo().label}</span></div>
             </div>
             <div style="text-align:center;flex:none;background:#f8fafc;border:2px solid #1e293b;border-radius:10px;padding:6px 10px;min-width:80px">
               <div style="font-size:9px;font-weight:900;color:#475569;letter-spacing:0.5px;line-height:1">総合評価</div>
@@ -1509,7 +1567,7 @@ function renderRadarCards(){
               ${traitBadges.map(b=>{
                 const c=b.score>0?'#15803d':b.score<0?'#dc2626':'#475569';
                 const bg=b.score>0?'#dcfce7':b.score<0?'#fee2e2':'#f1f5f9';
-                return`<span style="display:inline-flex;align-items:center;gap:3px;font-size:10px;font-weight:900;border:1.5px solid ${c};background:${bg};color:${c};border-radius:6px;padding:2px 7px">${b.label} ${b.score>0?'+':''}${b.score}</span>`;
+                return`<span style="display:inline-flex;align-items:center;gap:4px;font-size:10px;font-weight:900;border:1.5px solid ${c};background:${bg};color:${c};border-radius:6px;padding:2px 7px">${b.label} ${b.score>0?'+':''}${b.score} ${periodBadgeHtml({period_start:b.periodStart,period_end:b.periodEnd})}</span>`;
               }).join('')}
             </div>
           </div>`:''}
@@ -1518,7 +1576,7 @@ function renderRadarCards(){
             <div style="display:flex;flex-wrap:wrap;gap:4px">
               ${d.qualifications.map(q=>{
                 const sc=Number(q.score||0);
-                return`<span style="display:inline-flex;align-items:center;gap:3px;font-size:10px;font-weight:900;border:1.5px solid #7c3aed;background:#f3e8ff;color:#6b21a8;border-radius:6px;padding:2px 7px">${q.name}${sc!==0?` <span style="color:${sc>0?'#15803d':'#dc2626'}">${sc>0?'+':''}${sc}</span>`:''}</span>`;
+                return`<span style="display:inline-flex;align-items:center;gap:4px;font-size:10px;font-weight:900;border:1.5px solid #7c3aed;background:#f3e8ff;color:#6b21a8;border-radius:6px;padding:2px 7px">${q.name}${sc!==0?` <span style="color:${sc>0?'#15803d':'#dc2626'}">${sc>0?'+':''}${sc}</span>`:''} ${periodBadgeHtml({period_start:q._linkPeriodStart,period_end:q._linkPeriodEnd})}</span>`;
               }).join('')}
             </div>
           </div>`:''}
@@ -2886,30 +2944,40 @@ function renderAdmin(){
     const sortedStores=[...S.stores].sort((a,b)=>(a.sort_order||0)-(b.sort_order||0));
     const selectedStore=S.stores.find(s=>s.id===S.storePerf.storeId);
 
-    // 対象期間 (未選択なら今の査定期間を既定にする)
-    const periodOptions=standardPeriodOptions();
-    if(!S.storePerf.periodKey){
-      const dp=defaultAssessmentPeriod();
-      S.storePerf.periodKey=periodKeyOf(dp.start,dp.end);
-    }
+    // 対象期間: 記録のある期間 + 直近の査定期間 + 現在の期間だけを選択肢に出す
+    const periodOptions=inputPeriodOptions();
+    S.storePerf.periodKey=ensureInputPeriodKey(S.storePerf.periodKey);
     const selectedPeriod=parsePeriodKey(S.storePerf.periodKey)||defaultAssessmentPeriod();
     const selectedPeriodLabel=periodLabel(selectedPeriod.start,selectedPeriod.end);
 
-    // 選択中の店舗・期間の保存済みスコアを取得
+    // 選択中の店舗・期間の保存済みスコアを取得し、フォームに表示する
+    // (同じ期間の全レコードから項目ごとに最新の値を拾う)
     let lastEvalScores={};
     let savedPeriodKeys=[];
     let hasLegacyStorePerf=false;
+    let legacyScores={};
+    let lastSavedAt=null;
     if(selectedStore){
       const adminEvals=S.evals.filter(e=>e.evaluation_type==='admin'&&e.target_store_id===selectedStore.id);
       savedPeriodKeys=[...new Set(adminEvals.filter(e=>e.period_start&&e.period_end).map(e=>periodKeyOf(e.period_start,e.period_end)))].sort().reverse();
       hasLegacyStorePerf=adminEvals.some(e=>!(e.period_start&&e.period_end));
-      const samePeriodEvals=adminEvals.filter(e=>e.period_start===selectedPeriod.start&&e.period_end===selectedPeriod.end)
-        .sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));
-      if(samePeriodEvals[0]){
-        const lastEvalId=samePeriodEvals[0].id;
-        S.scores.filter(s=>s.evaluation_id===lastEvalId).forEach(s=>{
-          lastEvalScores[s.item_id||s.item_key]=s.score;
+      const collectScores=(evalRows)=>{
+        const out={};
+        [...evalRows].sort((a,b)=>new Date(b.created_at)-new Date(a.created_at)).forEach(ev=>{
+          S.scores.filter(sc=>sc.evaluation_id===ev.id).forEach(sc=>{
+            const k=sc.item_id||sc.item_key;
+            if(k&&out[k]===undefined&&Number(sc.score)>0)out[k]=Number(sc.score);
+          });
         });
+        return out;
+      };
+      const samePeriodEvals=adminEvals.filter(e=>e.period_start===selectedPeriod.start&&e.period_end===selectedPeriod.end);
+      lastEvalScores=collectScores(samePeriodEvals);
+      if(samePeriodEvals.length>0){
+        lastSavedAt=samePeriodEvals.map(e=>e.created_at).filter(Boolean).sort().slice(-1)[0]||null;
+      }
+      if(Object.keys(lastEvalScores).length===0&&hasLegacyStorePerf){
+        legacyScores=collectScores(adminEvals.filter(e=>!(e.period_start&&e.period_end)));
       }
     }
 
@@ -2958,7 +3026,8 @@ function renderAdmin(){
 
           <div style="background:#fff;border:1.5px solid #cbd5e1;border-radius:8px;padding:8px 10px;margin-bottom:10px;font-size:11px;font-weight:700;color:#475569;line-height:1.7">
             📅 対象期間: <strong style="color:#0f172a">${selectedPeriodLabel}</strong><br>
-            ${Object.keys(lastEvalScores).length>0?'この期間の保存済み点数を表示中。変更したい項目だけ選び直して保存してください（同じ期間だけ上書きされます）。':'この期間の店舗実績はまだ入力されていません。'}
+            ${Object.keys(lastEvalScores).length>0?`この期間の保存済み点数を表示中${lastSavedAt?`（${new Date(lastSavedAt).toLocaleString('ja-JP',{year:'numeric',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})} 保存）`:''}。変更したい項目だけ選び直して保存してください（同じ期間だけ上書きされます）。`:'この期間の店舗実績はまだ入力されていません。'}
+            ${Object.keys(legacyScores).length>0?`<br>参考: 期間未設定（旧データ）の保存値 … ${adminItems.filter(it=>legacyScores[it.id]).map(it=>`${it.label}: ${legacyScores[it.id]}点`).join(' / ')}`:''}
             ${savedPeriodKeys.length>0?`<br>保存済みの期間: ${savedPeriodKeys.map(k=>{const p=parsePeriodKey(k);return`<button onclick="S.storePerf.periodKey='${k}';S.storePerf.values={};render()" style="border:1.5px solid ${k===S.storePerf.periodKey?'#1e293b':'#cbd5e1'};background:${k===S.storePerf.periodKey?'#fde047':'#fff'};color:#0f172a;border-radius:6px;padding:2px 8px;font-size:11px;font-weight:900;cursor:pointer;font-family:inherit;margin:2px 2px 0 0">${periodLabel(p.start,p.end)}</button>`;}).join('')}`:''}
             ${hasLegacyStorePerf?'<br>※期間未設定の旧データがあります（集計の「全期間」では合算されます）。':''}
           </div>
@@ -3569,8 +3638,14 @@ function renderAdmin(){
           <div style="font-size:15px;font-weight:900;color:#0f172a;margin-bottom:10px;border-bottom:2px solid #1e293b;padding-bottom:6px">🔗 スタッフに能力を紐付け</div>
           <div style="font-size:11px;font-weight:700;color:#475569;margin-bottom:10px;line-height:1.5">
             上で登録した「特殊能力マスター」を、各スタッフに紐付けられます。<br>
-            紐付けた能力は集計画面の名刺カードに表示され、点数も加算されます。
+            紐付けた能力は集計画面の名刺カードに表示され、点数も加算されます。<br>
+            📅 紐付けは下で選んだ期間の分として保存されます。同じ能力でも期間ごとに別々に付け外しできます。
           </div>
+
+          <div style="font-size:12px;font-weight:900;color:#475569;margin-bottom:6px">📅 紐付けする期間</div>
+          <select onchange="S.abilityPeriodKey=this.value;render()" style="margin-bottom:10px;font-size:14px">
+            ${inputPeriodOptions().map(p=>`<option value="${p.id}" ${ensureInputPeriodKey(S.abilityPeriodKey)===p.id?'selected':''}>${p.label}</option>`).join('')}
+          </select>
 
           <!-- 対象スタッフ選択 -->
           <select onchange="S.targetStaffId=this.value;render()" style="margin-bottom:10px">
@@ -3587,13 +3662,15 @@ function renderAdmin(){
               <div style="font-size:12px;font-weight:900;margin-bottom:8px">${targetStaff.name} の保有能力</div>
               <div style="display:flex;flex-direction:column;gap:4px">
                 ${S.traitOptions.length===0?'<div style="color:#94a3b8;font-size:12px">先に上で特殊能力マスターを登録してください</div>':S.traitOptions.map(t=>{
-                  const has=(S.abilities||[]).some(a=>a.target_staff_id===targetStaff.id&&a.label===t.name);
+                  const selPeriod=parsePeriodKey(ensureInputPeriodKey(S.abilityPeriodKey));
+                  const myLinks=(S.abilities||[]).filter(a=>a.target_staff_id===targetStaff.id&&a.label===t.name);
+                  const has=myLinks.some(a=>selPeriod&&a.period_start===selPeriod.start&&a.period_end===selPeriod.end);
                   const sc=Number(t.score||0);
                   const scColor=sc>0?'#15803d':sc<0?'#dc2626':'#475569';
                   return`<label style="display:flex;align-items:center;gap:10px;padding:8px 10px;border:2.5px solid ${has?'#d97706':'#cbd5e1'};border-radius:8px;background:${has?'#fef3c7':'#fff'};cursor:pointer;font-size:13px;font-weight:${has?'900':'700'};color:${has?'#0f172a':'#475569'};box-shadow:${has?'0 2px 0 #d97706':'none'};transition:all 0.15s">
                     <span style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border:2px solid ${has?'#d97706':'#94a3b8'};border-radius:5px;background:${has?'#d97706':'#fff'};color:#fff;font-size:14px;font-weight:900;flex:none">${has?'✓':''}</span>
                     <input type="checkbox" ${has?'checked':''} onchange="toggleStaffAbility('${targetStaff.id}','${t.name.replace(/'/g,"\\'")}',${sc})" style="display:none">
-                    <span style="flex:1">⭐ ${t.name}</span>
+                    <span style="flex:1">⭐ ${t.name}${myLinks.length>0?`<span style="display:flex;flex-wrap:wrap;gap:3px;margin-top:3px">${myLinks.map(a=>periodBadgeHtml(a)).join('')}</span>`:''}</span>
                     <span style="font-size:11px;font-weight:900;color:${scColor}">${sc>0?'+':''}${sc}点</span>
                   </label>`;
                 }).join('')}
@@ -3633,6 +3710,11 @@ function renderAdmin(){
           <!-- スタッフに資格を紐付け -->
           <div style="margin-top:14px;padding-top:10px;border-top:2px dashed #cbd5e1">
             <div style="font-size:13px;font-weight:900;margin-bottom:8px">🔗 スタッフに資格を紐付け</div>
+            <div style="font-size:11px;font-weight:700;color:#475569;margin-bottom:8px;line-height:1.5">📅 紐付けは下で選んだ期間の分として保存されます（期間カラム追加後）。</div>
+            <div style="font-size:12px;font-weight:900;color:#475569;margin-bottom:6px">📅 紐付けする期間</div>
+            <select onchange="S.qualPeriodKey=this.value;render()" style="margin-bottom:10px;font-size:14px">
+              ${inputPeriodOptions().map(p=>`<option value="${p.id}" ${ensureInputPeriodKey(S.qualPeriodKey)===p.id?'selected':''}>${p.label}</option>`).join('')}
+            </select>
             <select onchange="S.qualTargetStaffId=this.value;render()" style="margin-bottom:10px">
               <option value="">— スタッフを選択 —</option>
               ${S.staff.map(m=>{
@@ -3646,13 +3728,16 @@ function renderAdmin(){
         <div style="font-size:12px;font-weight:900;margin-bottom:8px">${qualTarget.name} の保有資格</div>
         <div style="display:flex;flex-direction:column;gap:4px">`;
       S.qualifications.forEach(q=>{
-        const has=S.staffQualifications.some(x=>x.staff_id===qualTarget.id&&x.qualification_id===q.id);
+        const selPeriod=parsePeriodKey(ensureInputPeriodKey(S.qualPeriodKey));
+        const myLinks=S.staffQualifications.filter(x=>x.staff_id===qualTarget.id&&x.qualification_id===q.id);
+        const has=myLinks.some(x=>selPeriod&&x.period_start===selPeriod.start&&x.period_end===selPeriod.end)
+          ||(myLinks.length>0&&!myLinks.some(x=>x.period_start&&x.period_end));
         const sc=Number(q.score||0);
         const scColor=sc>0?'#15803d':sc<0?'#dc2626':'#475569';
         html+=`<label style="display:flex;align-items:center;gap:10px;padding:8px 10px;border:2.5px solid ${has?'#7c3aed':'#cbd5e1'};border-radius:8px;background:${has?'#f3e8ff':'#fff'};cursor:pointer;font-size:13px;font-weight:${has?'900':'700'};color:${has?'#0f172a':'#475569'};box-shadow:${has?'0 2px 0 #7c3aed':'none'};transition:all 0.15s">
           <span style="display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border:2px solid ${has?'#7c3aed':'#94a3b8'};border-radius:5px;background:${has?'#7c3aed':'#fff'};color:#fff;font-size:14px;font-weight:900;flex:none">${has?'✓':''}</span>
           <input type="checkbox" ${has?'checked':''} onchange="toggleStaffQualification('${qualTarget.id}','${q.id}')" style="display:none">
-          <span style="flex:1">🎖 ${q.name}</span>
+          <span style="flex:1">🎖 ${q.name}${myLinks.length>0?`<span style="display:flex;flex-wrap:wrap;gap:3px;margin-top:3px">${myLinks.map(x=>periodBadgeHtml(x)).join('')}</span>`:''}</span>
           <span style="font-size:11px;font-weight:900;color:${scColor}">${sc>0?'+':''}${sc}点</span>
         </label>`;
       });
