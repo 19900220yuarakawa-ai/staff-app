@@ -77,7 +77,7 @@ let S={
   qualifications:[],staffQualifications:[],
   stores:[],staffStores:[],
   evals:[],scores:[],abilities:[],evalTraits:[],
-  targetStaffId:'',periodId:'',storeFilterId:'',evalRound:'latest',
+  targetStaffId:'',periodId:'',storeFilterId:'',
   radarView:'cards', // 'overlay' | 'cards' ※デモは個別カード初期表示
   form:{targetStaffId:'',periodId:'',values:{},selTraits:[],good:'',improve:'',comment:''},
   batchForm:{values:{}, selTraits:{}, periodId:'', message:''}, // values[staffId][itemId]=score, message=一言
@@ -108,11 +108,14 @@ let S={
   expandedEvalId:'',
   expandedStaffId:'',
   sent:false,
+  submitting:false, // 送信中フラグ (二重送信防止)
+  submitError:'',   // 送信失敗時のエラー表示
+  loadError:'',     // 読み込み失敗時のエラー表示
 };
 
 const params=new URLSearchParams(location.search);
 // 評価モード判定:
-// ?staff   = 社員さん用 (個人評価 + 他社員さんを一括評価)
+// ?staff   = 社員さん用 (自己評価 + 他社員さんを一括評価)
 // ?parttime = アルバイトさん用 (社員さんを一括評価)
 // ?parttime&store=xxx = その店舗のスタッフだけを評価対象に絞る
 // (パラメータなし) = 管理画面
@@ -128,7 +131,7 @@ S.urlStoreId=params.get('store')||'';
 S.urlPartTimeId=params.get('pt')||'';
 
 // 評価ステップ管理
-// staff: 'who' (誰か選択) → 'self' (個人評価) → 'others' (他評価) → 'done'
+// staff: 'who' (誰か選択) → 'self' (自己評価) → 'others' (他評価) → 'done'
 // parttime: 'others' (社員さん一括評価) → 'done'
 S.evalStep=null;
 // 評価者(社員モードでは本人、バイトモードでは未使用)
@@ -159,7 +162,7 @@ function evaluatorBadge(evaluator){
     staff:   {icon:'👥',label:'社員さん',     color:'#9d174d',bg:'#fce7f3'},
     parttime:{icon:'🎓',label:'アルバイトさん',color:'#166534',bg:'#dcfce7'},
     both:    {icon:'👥🎓',label:'社員さん+アルバイトさん',color:'#7c3aed',bg:'#ede9fe'},
-    admin:   {icon:'🏢',label:'本部採点',     color:'#9a3412',bg:'#fed7aa'},
+    admin:   {icon:'🏢',label:'店舗実績',     color:'#9a3412',bg:'#fed7aa'},
   };
   const m=map[evaluator]||{icon:'❓',label:'未設定',color:'#475569',bg:'#f1f5f9'};
   return`<span style="display:inline-flex;align-items:center;gap:3px;font-size:10px;font-weight:900;border:1.5px solid ${m.color};background:${m.bg};color:${m.color};border-radius:6px;padding:2px 7px;white-space:nowrap">${m.icon} ${m.label}</span>`;
@@ -169,36 +172,8 @@ function evaluatorBadge(evaluator){
 // レーダー用: スタッフの軸別スコア計算
 // =============================================================
 // 返り値: { axes: [{id,label,color,score}], totalAvg, traitScore, qualifications }
-// 査定ラウンド: 評価の作成日に30日以上の空白があれば別ラウンドとみなし、最新ラウンドの開始日時を返す
-function latestRoundStart(evals){
-  const dates=[...new Set((evals||[]).map(e=>e.created_at).filter(Boolean))].sort();
-  if(dates.length<2)return null;
-  let start=null,maxGap=0;
-  for(let i=1;i<dates.length;i++){
-    const gap=new Date(dates[i])-new Date(dates[i-1]);
-    if(gap>maxGap){maxGap=gap;start=new Date(dates[i]);}
-  }
-  return maxGap>=30*24*3600*1000?start:null;
-}
-
-// 前ラウンド(最新ラウンドの1つ前)の期間 {start, end} を返す。無ければ null
-function prevRoundRange(evals){
-  const dates=[...new Set((evals||[]).map(e=>e.created_at).filter(Boolean))].sort();
-  if(dates.length<2)return null;
-  const rounds=[[dates[0]]];
-  for(let i=1;i<dates.length;i++){
-    const gap=new Date(dates[i])-new Date(dates[i-1]);
-    if(gap>=30*24*3600*1000)rounds.push([dates[i]]);
-    else rounds[rounds.length-1].push(dates[i]);
-  }
-  if(rounds.length<2)return null;
-  const prev=rounds[rounds.length-2];
-  const latest=rounds[rounds.length-1];
-  return {start:new Date(prev[0]),end:new Date(latest[0])};
-}
-
 // =============================================================
-// 査定期間 (開始日～終了日) の管理
+// 評価期間 (開始日～終了日) の管理
 // 期間は「2026年6月1日～2026年11月30日」のように日付で表す。
 // 各レコードには period_start / period_end (date) を保存し、
 // 同じ開始日・終了日の組を1つの期間としてまとめる。
@@ -220,25 +195,41 @@ function parsePeriodKey(key){
   const p=key.split('_');
   return (p.length===2)?{start:p[0],end:p[1]}:null;
 }
-// 日付が属する半期の査定期間を返す (6/1～11/30 / 12/1～翌5/31)
+// 日付が属する半期の評価期間を返す (6/1～11/30 / 12/1～翌5/31)
 function halfYearPeriodContaining(d){
   const y=d.getFullYear(),m=d.getMonth()+1;
   if(m>=6&&m<=11)return{start:y+'-06-01',end:y+'-11-30'};
   if(m===12)return{start:y+'-12-01',end:(y+1)+'-05-31'};
   return{start:(y-1)+'-12-01',end:y+'-05-31'};
 }
-// 「今の査定期間」の既定値。
-// 査定は期間終了直後 (12月・6月) に行われる想定のため、
-// 前の期間が終わって31日以内なら、その終わったばかりの期間を返す。
+// 評価期間の回答期限 = 期間終了日の翌々月末日。
+// 例: 2026年6月1日～11月30日の期間 → 2027年1月31日まで
+//     2026年12月1日～2027年5月31日の期間 → 2027年7月31日まで
+function answerDeadline(period){
+  const p=String(period.end).slice(0,10).split('-').map(Number);
+  // 終了月の2か月後の月末日 (翌々月末)
+  const d=new Date(p[0],p[1]-1+3,0); // 終了月+2 の翌月0日 = 終了月+2 の月末
+  const mm=String(d.getMonth()+1).padStart(2,'0');
+  const dd=String(d.getDate()).padStart(2,'0');
+  return d.getFullYear()+'-'+mm+'-'+dd;
+}
+// アンケート送信時に記録する評価期間。
+// 前の期間が終わってから回答期限 (翌々月末) までは、その終わったばかりの期間を返す。
+// 期限を過ぎたら進行中の期間を返す。
 function defaultAssessmentPeriod(now){
   const d=now||new Date();
   const cur=halfYearPeriodContaining(d);
   const curStart=new Date(cur.start+'T00:00:00');
   const prevEnd=new Date(curStart.getTime()-24*3600*1000);
-  if(d-prevEnd<=31*24*3600*1000){
-    return halfYearPeriodContaining(prevEnd);
-  }
+  const prev=halfYearPeriodContaining(prevEnd);
+  const deadline=new Date(answerDeadline(prev)+'T23:59:59');
+  if(d<=deadline)return prev;
   return cur;
+}
+// 回答画面ヘッダー用の対象期間・回答期限表示 (判定ロジックから自動生成)
+function answerPeriodBannerHtml(){
+  const period=defaultAssessmentPeriod();
+  return `<div style="background:#eff6ff;border:2px solid #1e40af;border-radius:10px;padding:10px 12px;margin-bottom:14px;font-size:12px;font-weight:900;color:#1e3a8a;line-height:1.6">📅 ${periodLabel(period.start,period.end)}の評価です。回答期限は${fmtDateJP(answerDeadline(period))}まで</div>`;
 }
 // 「今回」の評価期間 = 直近に終了した半期。
 // 評価は半期に1回、期間終了後に行う運用のため、
@@ -323,15 +314,8 @@ function summaryPeriodInfo(){
     const p=(S.periods||[]).find(x=>x.id===S.periodId);
     if(p)return{label:p.label,detail:''};
   }
-  // 全期間表示: ラウンド絞り込みを反映した上で、実際に含まれる期間を列挙する
-  let evals=S.evals||[];
-  if(S.evalRound==='latest'){
-    const rs=latestRoundStart(evals);
-    if(rs)evals=evals.filter(e=>e.created_at&&new Date(e.created_at)>=rs);
-  }else if(S.evalRound==='prev'){
-    const pr=prevRoundRange(evals);
-    if(pr)evals=evals.filter(e=>{if(!e.created_at)return false;const t=new Date(e.created_at);return t>=pr.start&&t<pr.end;});
-  }
+  // 全期間表示: 実際に含まれる期間を列挙する
+  const evals=S.evals||[];
   const found=new Map();let hasLegacy=false;
   evals.forEach(e=>{
     if(e.period_start&&e.period_end){
@@ -342,9 +326,8 @@ function summaryPeriodInfo(){
   const labels=[...found.values()]
     .sort((a,b)=>a.start<b.start?1:(a.start>b.start?-1:0))
     .map(p=>periodDisplayLabel(p.start,p.end));
-  const roundLabel=S.evalRound==='latest'?'最新ラウンド（今期）':(S.evalRound==='prev'?'前ラウンド（前期）':'全期間');
-  if(labels.length===0)return{label:hasLegacy?'期間未設定（旧データ）':'—',detail:roundLabel};
-  return{label:labels.join(' / ')+(hasLegacy?' / 期間未設定（旧データ）':''),detail:roundLabel};
+  if(labels.length===0)return{label:hasLegacy?'期間未設定（旧データ）':'—',detail:''};
+  return{label:labels.join(' / ')+(hasLegacy?' / 期間未設定（旧データ）':''),detail:''};
 }
 // データに存在する期間の一覧を作る。
 // 評価・能力・一言・資格紐付けのどれかに記録がある期間は必ず選択肢に出す。
@@ -416,14 +399,6 @@ function computeStaffRadar(staffId,periodId){
     e.target_staff_id===staffId &&
     (!periodId||evalInPeriod(e,periodId))
   );
-  // 査定ラウンド絞り込み: 'latest'=最新ラウンドのみ / 'prev'=前ラウンドのみ / 'all'=全期間
-  if(!periodId&&S.evalRound==='latest'){
-    const rs=latestRoundStart(S.evals);
-    if(rs)allEvals=allEvals.filter(e=>e.created_at&&new Date(e.created_at)>=rs);
-  }else if(!periodId&&S.evalRound==='prev'){
-    const pr=prevRoundRange(S.evals);
-    if(pr)allEvals=allEvals.filter(e=>{if(!e.created_at)return false;const t=new Date(e.created_at);return t>=pr.start&&t<pr.end;});
-  }
   // self も含めて全評価を取得(セクションの evaluator に応じて使い分ける)
   const evalIds=allEvals.map(e=>e.id);
   const scores=S.scores.filter(s=>evalIds.includes(s.evaluation_id));
@@ -456,11 +431,11 @@ function computeStaffRadar(staffId,periodId){
     const partAvg=partVals.length?partVals.reduce((a,b)=>a+b,0)/partVals.length:null;
     const adminAvg=adminVals.length?adminVals.reduce((a,b)=>a+b,0)/adminVals.length:null;
     let avg=0;
-    // 本部採点(admin)セクション: adminスコアのみ
+    // 店舗実績(admin)セクション: adminスコアのみ
     if(sec.evaluator==='admin'){
       avg=adminAvg!==null?adminAvg:0;
     }
-    // 個人評価(self)セクション: 自己評価のみ
+    // 自己評価(self)セクション: 自己評価のみ
     else if(sec.evaluator==='self'){
       avg=selfAvg!==null?selfAvg:0;
     }
@@ -606,7 +581,7 @@ async function loadAll(){
       sb.from('employee_staff_stores').select('*'),
       sb.from('employee_eval_sections').select('*').eq('is_active',true).order('sort_order',{ascending:true}),
       sb.from('employee_eval_items').select('*').eq('is_active',true).order('sort_order',{ascending:true}),
-      sb.from('employee_trait_options').select('*'),
+      sb.from('employee_trait_options').select('*').eq('is_active',true),
       sb.from('employee_qualifications').select('*').eq('is_active',true).order('sort_order',{ascending:true}),
       sb.from('employee_staff_qualifications').select('*'),
       sb.from('employee_special_abilities').select('*').order('created_at',{ascending:false}),
@@ -617,6 +592,22 @@ async function loadAll(){
       sb.from('employee_evaluation_traits').select('*'),
       sb.from('employee_leader_eval_items').select('*').eq('is_active',true).order('sort_order',{ascending:true}),
     ]);
+    // どれか1つでも失敗したら、空データとして扱わずエラー表示にする
+    const loadResults=[
+      ['店舗',storesR],['スタッフ',staffR],['スタッフ所属',staffStoresR],
+      ['評価セクション',sectionsR],['評価項目',itemsR],['特殊能力',traitOptR],
+      ['資格',qualR],['スタッフ資格',staffQualR],['能力',abilitiesR],
+      ['一言',partnotesR],['評価割当て',assignmentsR],['評価',evalsR],
+      ['評価スコア',scoresR],['評価特性',evalTraitsR],['責任者項目',leaderItemsR],
+    ];
+    const failed=loadResults.filter(([,r])=>r&&r.error);
+    if(failed.length){
+      S.loadError='データの読み込みに失敗しました（'+failed.map(([name])=>name).join('・')+'）。通信環境を確認して、再読み込みしてください。';
+      console.error('loadAll query errors',failed.map(([name,r])=>name+': '+(r.error.message||r.error)));
+      S.loading=false;render();
+      return;
+    }
+    S.loadError='';
     S.stores=storesR.data||[];
     S.staff=staffR.data||[];
     S.staffStores=staffStoresR.data||[];
@@ -652,8 +643,16 @@ async function loadAll(){
       S._periodInitialized=true;
       const cur=currentAssessmentPeriod();
       const curKey=periodKeyOf(cur.start,cur.end);
-      // 集計・一言は「今回」のデータがある場合だけ初期表示を今回にする
-      if((S.evals||[]).some(e=>e.period_start===cur.start&&e.period_end===cur.end))S.periodId=curKey;
+      // 集計の初期表示は「今回」。今回のデータが無ければ記録のある最新期間
+      if((S.evals||[]).some(e=>e.period_start===cur.start&&e.period_end===cur.end)){
+        S.periodId=curKey;
+      }else{
+        const evalPeriods=[...new Map((S.evals||[])
+          .filter(e=>e.period_start&&e.period_end)
+          .map(e=>[periodKeyOf(e.period_start,e.period_end),{id:periodKeyOf(e.period_start,e.period_end),start:e.period_start}]))
+          .values()].sort((a,b)=>a.start<b.start?1:(a.start>b.start?-1:0));
+        if(evalPeriods.length)S.periodId=evalPeriods[0].id;
+      }
       if((S.partnotes||[]).some(n=>n.period_start===cur.start&&n.period_end===cur.end))S.partnotePeriodFilter=curKey;
       // 入力系 (店舗実績・能力資格マスター) は今回を初期値にする
       S.storePerf.periodKey=curKey;
@@ -662,19 +661,21 @@ async function loadAll(){
     }
   }catch(e){
     console.error('loadAll error',e);
-    showToast('読み込みエラー: '+e.message,true);
+    S.loadError='データの読み込みに失敗しました。通信環境を確認して、再読み込みしてください。';
   }
   S.loading=false;render();
 }
 
 
 async function submitEval(){
+  if(S.sent||S.submitting)return;
   const type=S.mode;
   if(!S.form.targetStaffId){showToast('評価対象のスタッフを選んでください',true);return;}
   const vals=S.form.values;
   const filled=Object.values(vals).filter(v=>v>0);
   if(filled.length===0){showToast('少なくとも1項目は評価してください',true);return;}
   if(filled.length!==Object.keys(vals).length&&!confirm('未回答の項目があります。このまま送信しますか?'))return;
+  S.submitting=true;S.submitError='';
   try{
     const avg=filled.reduce((a,b)=>a+b,0)/filled.length;
     const total=Object.values(vals).reduce((a,b)=>a+Number(b||0),0);
@@ -709,7 +710,7 @@ async function submitEval(){
       if(tr.error)throw tr.error;
     }
     S.sent=true;render();
-  }catch(e){showToast('送信エラー: '+e.message,true);}
+  }catch(e){S.submitting=false;S.submitError='送信エラーが発生しました。通信環境を確認して、もう一度お試しください。';showToast('送信エラー: '+e.message,true);render();}
 }
 
 // スタッフ管理(専用テーブル)
@@ -868,7 +869,7 @@ async function saveStorePerf(){
   const period=parsePeriodKey(S.storePerf.periodKey)||defaultAssessmentPeriod();
   const pLabel=periodDisplayLabel(period.start,period.end);
 
-  // 採点項目: 本部採点(admin)セクションの項目
+  // 採点項目: 店舗実績(admin)セクションの項目
   const adminSections=S.sections.filter(s=>s.evaluator==='admin');
   const adminItems=[];
   adminSections.forEach(sec=>{
@@ -1139,6 +1140,7 @@ async function toggleMainParttime(staffId){
 
 // 責任者アンケートの送信
 async function submitLeaderEval(){
+  if(S.sent||S.submitting)return;
   const candidates=S.staff.filter(s=>s.is_leader_candidate&&s.is_active!==false);
   const items=S.leaderItems.filter(i=>i.is_active!==false);
 
@@ -1160,6 +1162,7 @@ async function submitLeaderEval(){
 }
 
 function showLeaderConfirmModal({candidates,items,unfilledCount,completedCount}){
+  if(document.getElementById('leader-confirm-modal'))return;
   const modal=document.createElement('div');
   modal.id='leader-confirm-modal';
   modal.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px';
@@ -1198,6 +1201,8 @@ function showLeaderConfirmModal({candidates,items,unfilledCount,completedCount})
 }
 
 async function doSubmitLeaderEval(){
+  if(S.sent||S.submitting)return;
+  S.submitting=true;S.submitError='';
   const candidates=S.staff.filter(s=>s.is_leader_candidate&&s.is_active!==false);
   const items=S.leaderItems.filter(i=>i.is_active!==false);
   let savedCount=0;
@@ -1228,7 +1233,12 @@ async function doSubmitLeaderEval(){
     await loadAll();
   }catch(e){
     console.error('doSubmitLeaderEval error:',e);
+    S.submitting=false;
+    S.submitError=savedCount>0
+      ? `送信の途中でエラーが発生しました（${savedCount}人分は保存済みです）。再送すると重複する可能性があるため、管理者に連絡してください。`
+      : '送信エラーが発生しました。通信環境を確認して、もう一度お試しください。';
     showToast('送信エラー: '+e.message,true);
+    render();
   }
 }
 
@@ -1382,6 +1392,18 @@ function copyStoreUrl(storeId){
 }
 
 function render(){
+  if(S.loadError&&!S.loading){
+    document.getElementById('app').innerHTML=`
+      <div class="card" style="max-width:480px;margin:40px auto">
+        <div style="padding:36px 20px;text-align:center">
+          <div style="font-size:50px;margin-bottom:10px">⚠️</div>
+          <div style="font-size:17px;font-weight:900;margin-bottom:10px;color:#991b1b">読み込みエラー</div>
+          <div style="font-size:13px;color:#475569;font-weight:700;line-height:1.7;margin-bottom:18px">${S.loadError}</div>
+          <button class="btn btn-primary" style="padding:14px 28px;font-size:15px" onclick="S.loadError='';loadAll()">🔄 再読み込み</button>
+        </div>
+      </div>`;
+    return;
+  }
   if(S.loading){
     document.getElementById('app').innerHTML='<div style="text-align:center;padding:80px;font-weight:700;color:#64748b">読み込み中...</div>';
     return;
@@ -1454,14 +1476,6 @@ function renderViewMode(){
           ${S.stores.map(st=>`<option value="${st.id}" ${S.storeFilterId===st.id?'selected':''}>${st.name}</option>`).join('')}
         </select>
       </div>
-    </div>
-    <div style="margin-top:8px">
-      <div style="font-size:11px;font-weight:900;color:#64748b;margin-bottom:4px">🗓 対象ラウンド（期間が「全期間」のときだけ）</div>
-      <select onchange="S.evalRound=this.value;render()" ${S.periodId?'disabled style="opacity:0.45"':''}>
-        <option value="latest" ${S.evalRound==='latest'?'selected':''}>最新ラウンド(今期)のみ</option>
-        <option value="prev" ${S.evalRound==='prev'?'selected':''}>前ラウンド(前期)のみ</option>
-        <option value="all" ${S.evalRound==='all'?'selected':''}>全期間</option>
-      </select>
     </div>
   </div></div>`;
 
@@ -1604,7 +1618,7 @@ function renderRadarCards(){
 
         <!-- 🎯 目標(メモ) -->
         ${goal?`<div style="padding:10px 16px;background:#fffbeb;border-bottom:1.5px dashed #cbd5e1">
-          <div style="font-size:10px;font-weight:900;color:#92400e;margin-bottom:3px;letter-spacing:0.3px">🎯 次回査定までの目標</div>
+          <div style="font-size:10px;font-weight:900;color:#92400e;margin-bottom:3px;letter-spacing:0.3px">🎯 次回評価までの目標</div>
           <div style="font-size:12px;font-weight:700;color:#0f172a;line-height:1.5">${goal}</div>
         </div>`:''}
 
@@ -1618,7 +1632,7 @@ function renderRadarCards(){
             if(cnts.self)parts.push(`自己${cnts.self}件`);
             if(cnts.staff)parts.push(`社員さん${cnts.staff}件`);
             if(cnts.parttime)parts.push(`アルバイトさん${cnts.parttime}件`);
-            if(cnts.admin)parts.push(`本部${cnts.admin}件`);
+            if(cnts.admin)parts.push(`店舗実績${cnts.admin}件`);
             return(parts.join(' / ')||'評価なし')+(d.traitScore!==0?` / 補正${d.traitScore>=0?'+':''}${d.traitScore}`:'');
           })()}</div>
         </div>
@@ -1657,7 +1671,7 @@ function renderRadarCards(){
               {type:'self',label:'🧑 自己評価',bg:'#f1f5f9',border:'#94a3b8',itemKey:'for_self'},
               {type:'staff',label:'👥 社員さん',bg:'#dbeafe',border:'#2563eb',itemKey:'for_staff'},
               {type:'parttime',label:'🎓 アルバイトさん',bg:'#fef3c7',border:'#d97706',itemKey:'for_parttime'},
-              {type:'admin',label:'🏢 本部採点',bg:'#fed7aa',border:'#c2410c',itemKey:null},
+              {type:'admin',label:'🏢 店舗実績',bg:'#fed7aa',border:'#c2410c',itemKey:null},
             ];
 
             // axesから軸スコアを取得
@@ -1791,7 +1805,7 @@ function renderRadarCards(){
       <span style="font-size:11px;color:#475569">例: 各軸4点 → 96点 + 補正8 = <strong style="color:#0f172a">104点(S)</strong></span>
       <br>
       <strong style="color:#0f172a">📊 各軸の評価者:</strong>
-      <span style="font-size:11px">個人評価 = 自己 / 通常軸 = 社員さん+バイト1:1 / 店舗実績 = 本部</span>
+      <span style="font-size:11px">自己評価 = 本人 / 通常軸 = 社員さん+バイト1:1 / 店舗実績 = 店舗ごとの採点</span>
     </div>`);
   }
 
@@ -1803,8 +1817,8 @@ function renderRadarCards(){
 // =================================================================
 // =================================================================
 // 統合評価フォーム
-// staffモード: 個人評価 → 他社員評価 (本人除外)
-// parttimeモード: 社員さん全員を匿名評価 (個人評価なし)
+// staffモード: 自己評価 → 他社員評価 (本人除外)
+// parttimeモード: 社員さん全員を匿名評価 (自己評価なし)
 // =================================================================
 
 // タブ右上に置く「📖 説明を見る/閉じる」ボタンのHTML
@@ -2003,6 +2017,9 @@ function renderEvalFlow(){
     return;
   }
 
+  // 送信失敗の表示 (完了画面にはしない)
+  S._submitErrorBanner=S.submitError?`<div style="max-width:760px;margin:0 auto 12px;background:#fee2e2;border:2.5px solid #dc2626;border-radius:12px;padding:12px 14px;font-size:13px;font-weight:900;color:#991b1b;line-height:1.6">⚠️ ${S.submitError}</div>`:'';
+
   // 完了画面
   if(S.evalStep==='done'||S.sent){
     document.getElementById('app').innerHTML=`
@@ -2027,7 +2044,7 @@ function renderEvalFlow(){
   if(!S.evalStep){
     if(type==='staff')S.evalStep='who'; // 社員: まず誰か聞く
     else S.evalStep='others'; // バイト: いきなり他者評価
-    if(!S.activeTab)S.activeTab='self'; // 社員モードでデフォルト個人評価タブ
+    if(!S.activeTab)S.activeTab='self'; // 社員モードでデフォルト自己評価タブ
   }
 
   // ステップ別レンダー
@@ -2046,7 +2063,7 @@ function renderStepWho(){
       </div>
     </div>
     <div style="padding:18px">
-
+      ${answerPeriodBannerHtml()}
       <!-- 匿名性の説明 -->
       <div style="background:#dbeafe;border:2px solid #1e40af;border-radius:12px;padding:12px;margin-bottom:16px">
         <div style="font-size:13px;font-weight:900;color:#1e40af;margin-bottom:6px">🔒 匿名アンケートです</div>
@@ -2069,10 +2086,10 @@ function renderStepWho(){
       `:''}
     </div>
   </div></div>`;
-  document.getElementById('app').innerHTML=html;
+  document.getElementById('app').innerHTML=(S._submitErrorBanner||'')+html;
 }
 
-// ステップ2: 個人評価(本人による自己採点)
+// ステップ2: 自己評価(本人による自己採点)
 function renderStepSelf(){
   const reviewer=S.staff.find(m=>m.id===S.reviewerStaffId);
   if(!reviewer){S.evalStep='who';render();return;}
@@ -2086,7 +2103,7 @@ function renderStepSelf(){
   let html=`<div style="max-width:540px;margin:0 auto"><div class="card">
     <div class="card-header" style="background:#fef3c7">
       <div>
-        <div style="font-size:20px;font-weight:900;color:#0f172a">🧑 個人評価(${reviewer.name}さん)</div>
+        <div style="font-size:20px;font-weight:900;color:#0f172a">🧑 自己評価(${reviewer.name}さん)</div>
         <div style="font-size:11px;font-weight:700;color:#475569;margin-top:3px">ステップ 2/3: 自分自身を振り返って評価してください</div>
       </div>
     </div>
@@ -2143,13 +2160,13 @@ function renderStepSelf(){
   document.getElementById('app').innerHTML=html;
 }
 
-// ステップ2(タブ式): 個人評価+他者一括評価を切り替えて入力
+// ステップ2(タブ式): 自己評価+他者一括評価を切り替えて入力
 function renderStepCombined(){
   const reviewer=S.staff.find(m=>m.id===S.reviewerStaffId);
   if(!reviewer){S.evalStep='who';render();return;}
   const sg=evalScaleGuide();
 
-  // 個人評価データ
+  // 自己評価データ
   const selfItems=S.items.filter(i=>i.for_self&&i.is_active!==false).sort((a,b)=>(a.sort_order||0)-(b.sort_order||0));
   const selfFilled=selfItems.map(i=>S.form.values[i.id]||0).filter(v=>v>0);
   const selfMax=selfItems.length*5;
@@ -2179,7 +2196,7 @@ function renderStepCombined(){
       </div>
     </div>
     <div style="padding:14px">
-
+      ${answerPeriodBannerHtml()}
       <!-- 匿名告知 -->
       <div style="background:#fef9c3;border:1.5px solid #ca8a04;border-radius:10px;padding:8px 12px;margin-bottom:14px;font-size:11px;font-weight:700;color:#713f12;line-height:1.6">
         🔒 ご回答は<strong>匿名</strong>で記録されます。「誰が誰を何点で評価したか」は管理者からも分かりません。
@@ -2196,7 +2213,7 @@ function renderStepCombined(){
       <!-- タブ切替 -->
       <div style="display:flex;gap:6px;margin-bottom:14px;border-bottom:2px solid #1e293b">
         <button onclick="S.activeTab='self';render()" style="flex:1;padding:12px 8px;background:${activeTab==='self'?'#fef3c7':'#fff'};border:2px solid #1e293b;border-bottom:none;border-radius:8px 8px 0 0;font-size:13px;font-weight:900;cursor:pointer;color:#0f172a">
-          ① 個人評価 ${selfDone?'✅':`(${selfFilled.length}/${selfItems.length})`}
+          ① 自己評価 ${selfDone?'✅':`(${selfFilled.length}/${selfItems.length})`}
         </button>
         <button onclick="S.activeTab='others';render()" style="flex:1;padding:12px 8px;background:${activeTab==='others'?'#fce7f3':'#fff'};border:2px solid #1e293b;border-bottom:none;border-radius:8px 8px 0 0;font-size:13px;font-weight:900;cursor:pointer;color:#0f172a">
           ② 他の社員さん(${targets.length}人) ${otherDone?'✅':`(${otherFilled}/${otherTotal})`}
@@ -2204,12 +2221,12 @@ function renderStepCombined(){
       </div>`;
 
   if(activeTab==='self'){
-    // === 個人評価セクション ===
+    // === 自己評価セクション ===
     const sec=S.sections.find(s=>s.id==='sec1');
     html+=`<div style="background:${sec?sec.color:'#fef3c7'};border:2px solid #1e293b;border-radius:12px;padding:12px;margin-bottom:14px">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:10px;flex-wrap:wrap">
         <div style="display:flex;align-items:center;gap:6px">
-          <div style="font-size:15px;font-weight:900;color:#0f172a">個人評価(自分自身)</div>
+          <div style="font-size:15px;font-weight:900;color:#0f172a">自己評価(自分自身)</div>
 
         </div>
         <div style="font-size:12px;font-weight:900;color:#475569">${selfSum}/${selfMax}点</div>
@@ -2281,18 +2298,19 @@ function renderStepCombined(){
   // 一括送信ボタン(共通・タブ下部)
   html+=`<div style="border-top:2px dashed #cbd5e1;padding-top:14px;margin-top:14px">
     <div style="background:#dbeafe;border:1.5px solid #1e40af;border-radius:10px;padding:10px;margin-bottom:10px;font-size:11px;font-weight:700;color:#1e40af;text-align:center">
-      📋 個人評価: ${selfFilled.length}/${selfItems.length}問 ・ 他の社員さん評価: ${otherFilled}/${otherTotal}問
+      📋 自己評価: ${selfFilled.length}/${selfItems.length}問 ・ 他の社員さん評価: ${otherFilled}/${otherTotal}問
     </div>
     <button class="btn btn-primary" style="width:100%;padding:18px;font-size:18px;box-shadow:0 4px 0 #1e293b" onclick="submitCombined()">📤 すべて一括送信(${1+targets.length}件)</button>
     <div style="font-size:11px;color:#94a3b8;text-align:center;margin-top:8px">送信後は変更できません。匿名で記録されます。</div>
   </div>
     </div>
   </div></div>`;
-  document.getElementById('app').innerHTML=html;
+  document.getElementById('app').innerHTML=(S._submitErrorBanner||'')+html;
 }
 
-// 個人評価+他者一括の送信
+// 自己評価+他者一括の送信
 function submitCombined(){
+  if(S.sent||S.submitting)return;
   const reviewer=S.staff.find(m=>m.id===S.reviewerStaffId);
   if(!reviewer){showToast('評価者が選択されていません',true);return;}
 
@@ -2321,6 +2339,7 @@ function submitCombined(){
 
 // 統合フォーム用の確認モーダル
 function showConfirmModalForCombined({reviewer,targets,unfilledCount,selfFilled,selfTotal,completedTargets}){
+  if(document.getElementById('confirm-modal'))return;
   const modal=document.createElement('div');
   modal.id='confirm-modal';
   modal.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px';
@@ -2361,6 +2380,8 @@ function showConfirmModalForCombined({reviewer,targets,unfilledCount,selfFilled,
 
 // 実際の送信処理
 async function doSubmitCombined(){
+  if(S.sent||S.submitting)return;
+  S.submitting=true;S.submitError='';
   const reviewer=S.staff.find(m=>m.id===S.reviewerStaffId);
   if(!reviewer){showToast('評価者が選択されていません',true);return;}
 
@@ -2372,7 +2393,7 @@ async function doSubmitCombined(){
 
   let savedCount=0;
   try{
-    // 1) 個人評価(本人)
+    // 1) 自己評価(本人)
     if(selfFilled.length>0){
       const sum=selfFilled.reduce((a,i)=>a+S.form.values[i.id],0);
       const avg=sum/selfFilled.length;
@@ -2420,7 +2441,12 @@ async function doSubmitCombined(){
     render();
   }catch(e){
     console.error('submit error',e);
+    S.submitting=false;
+    S.submitError=savedCount>0
+      ? `送信の途中でエラーが発生しました（${savedCount}件は保存済みです）。再送すると重複する可能性があるため、管理者に連絡してください。`
+      : '送信エラーが発生しました。通信環境を確認して、もう一度お試しください。';
     showToast('送信エラー: '+e.message,true);
+    render();
   }
 }
 
@@ -2507,7 +2533,7 @@ function renderStepOthers(){
       </div>
     </div>
     <div style="padding:14px">
-
+      ${answerPeriodBannerHtml()}
       <!-- 匿名性の念押し -->
       <div style="background:#dbeafe;border:2px solid #1e40af;border-radius:10px;padding:10px;margin-bottom:14px">
         <div style="font-size:12px;font-weight:900;color:#1e40af">🔒 完全に匿名です — 「誰が」採点したかは記録されません</div>
@@ -2594,12 +2620,13 @@ function renderStepOthers(){
       <div style="font-size:11px;color:#94a3b8;text-align:center;margin-top:8px">送信後は変更できません。<strong>匿名</strong>で送信されます。</div>
     </div>
   </div></div>`;
-  document.getElementById('app').innerHTML=html;
+  document.getElementById('app').innerHTML=(S._submitErrorBanner||'')+html;
 }
 
-// 一括送信(個人評価+他者評価)
+// 一括送信(自己評価+他者評価)
 // 送信前: 確認モーダル表示
 function submitAllSteps(){
+  if(S.sent||S.submitting)return;
   const type=S.mode;
   const reviewer=type==='staff'?S.staff.find(m=>m.id===S.reviewerStaffId):null;
 
@@ -2628,7 +2655,7 @@ function submitAllSteps(){
     });
   });
 
-  // 個人評価項目の回答(社員モードのみ)
+  // 自己評価項目の回答(社員モードのみ)
   let selfFilled=[];
   let selfTotal=0;
   if(type==='staff'&&reviewer){
@@ -2650,6 +2677,7 @@ function submitAllSteps(){
 
 // 送信確認モーダル
 function showConfirmModal({type,reviewer,targets,unfilledCount,selfFilled,selfTotal,completedTargets}){
+  if(document.getElementById('confirm-modal'))return;
   // モーダル背景
   const modal=document.createElement('div');
   modal.id='confirm-modal';
@@ -2714,6 +2742,8 @@ function showConfirmModal({type,reviewer,targets,unfilledCount,selfFilled,selfTo
 
 // 実際の送信処理
 async function doSubmitAllSteps(){
+  if(S.sent||S.submitting)return;
+  S.submitting=true;S.submitError='';
   const type=S.mode;
   const reviewer=type==='staff'?S.staff.find(m=>m.id===S.reviewerStaffId):null;
 
@@ -2735,7 +2765,7 @@ async function doSubmitAllSteps(){
     }
   }
 
-  // 個人評価項目の回答(社員モードのみ)
+  // 自己評価項目の回答(社員モードのみ)
   let selfFilled=[];
   if(type==='staff'&&reviewer){
     const selfItems=S.items.filter(i=>i.for_self&&i.is_active!==false);
@@ -2744,7 +2774,7 @@ async function doSubmitAllSteps(){
 
   let savedCount=0;
   try{
-    // 1. 個人評価(社員モードのみ)
+    // 1. 自己評価(社員モードのみ)
     if(type==='staff'&&reviewer&&selfFilled.length>0){
       const sum=selfFilled.reduce((a,i)=>a+S.form.values[i.id],0);
       const avg=sum/selfFilled.length;
@@ -2791,11 +2821,16 @@ async function doSubmitAllSteps(){
     if(type==='parttime'){
       const msg=(S.batchForm.message||'').trim();
       if(msg){
-        await insertWithPeriod('employee_partnotes',[{
+        const pn=await insertWithPeriod('employee_partnotes',[{
           message:msg,
           store_id:S.urlStoreId||null,
           ...periodFields(defaultAssessmentPeriod())
         }]);
+        if(pn.error){
+          const err=new Error('一言コメントの保存に失敗しました');
+          err.isPartnoteError=true;
+          throw err;
+        }
       }
     }
 
@@ -2805,7 +2840,16 @@ async function doSubmitAllSteps(){
     render();
   }catch(e){
     console.error('submit error',e);
+    S.submitting=false;
+    if(e.isPartnoteError){
+      S.submitError='評価は送信されましたが、一言コメントの保存に失敗しました。再送すると評価が重複するため、もう一度送信せず管理者に連絡してください。';
+    }else if(savedCount>0){
+      S.submitError=`送信の途中でエラーが発生しました（${savedCount}件は保存済みです）。再送すると重複する可能性があるため、管理者に連絡してください。`;
+    }else{
+      S.submitError='送信エラーが発生しました。通信環境を確認して、もう一度お試しください。';
+    }
     showToast('送信エラー: '+e.message,true);
+    render();
   }
 }
 
@@ -2847,6 +2891,7 @@ function renderLeaderEvalFlow(){
         ${targetStore?`「${targetStore.name}」の責任者候補(${candidates.length}人)を評価してください<br>`:`責任者候補(${candidates.length}人)を評価してください<br>`}
         <span style="color:#15803d;font-weight:900">🔒 完全匿名</span>
       </div>
+      <div style="margin-top:10px">${answerPeriodBannerHtml()}</div>
     </div>
 
     <div style="padding:14px">`;
@@ -2894,7 +2939,7 @@ function renderLeaderEvalFlow(){
     </div>
   </div>`;
 
-  document.getElementById('app').innerHTML=html;
+  document.getElementById('app').innerHTML=(S._submitErrorBanner||'')+html;
 }
 
 // 責任者アンケート用のスコア設定
@@ -2998,7 +3043,7 @@ function renderAdmin(){
 
 
   if(S.tab==='storeperf'){
-    // 店舗実績(本部採点)用の項目を取得
+    // 店舗実績用の項目を取得
     // セクションのevaluator='admin'の項目を探す
     const adminSections=S.sections.filter(s=>s.evaluator==='admin');
     const adminItems=[];
@@ -3054,13 +3099,13 @@ function renderAdmin(){
       <div style="padding:12px">
 
         ${helpBlock('storeperf',`<div style="background:#fed7aa;border:1.5px solid #c2410c;border-radius:10px;padding:10px 12px;margin-bottom:14px;font-size:12px;font-weight:700;color:#7c2d12;line-height:1.6">
-          💡 店舗実績(売上目標達成率・客単価など)を本部から採点します。<br>
+          💡 店舗実績(売上目標達成率・客単価など)を店舗ごとに採点します。<br>
           📊 入力した点数は、その店舗に所属する全スタッフのレーダーチャートの「店舗実績評価」軸に反映されます。<br>
           📅 期間ごとに保存されます。同じ期間で保存し直すとその期間だけ上書きされ、他の期間のデータは残ります。
         </div>`)}
 
         ${sortedStores.length===0?`<div style="background:#fef9c3;border:1.5px solid #ca8a04;border-radius:10px;padding:14px;text-align:center;color:#713f12;font-size:13px;font-weight:700">先に「🏢👥 店舗・スタッフ管理」タブで店舗を登録してください</div>`:''}
-        ${adminItems.length===0?`<div style="background:#fee2e2;border:1.5px solid #dc2626;border-radius:10px;padding:14px;text-align:center;color:#7f1d1d;font-size:13px;font-weight:700;margin-top:10px">⚠️ 店舗実績用の評価項目(本部採点)がありません。「📝 評価項目」タブで「店舗実績評価」セクションに項目を追加してください。</div>`:''}
+        ${adminItems.length===0?`<div style="background:#fee2e2;border:1.5px solid #dc2626;border-radius:10px;padding:14px;text-align:center;color:#7f1d1d;font-size:13px;font-weight:700;margin-top:10px">⚠️ 店舗実績用の評価項目がありません。「📝 評価項目」タブで「店舗実績評価」セクションに項目を追加してください。</div>`:''}
 
         ${sortedStores.length>0&&adminItems.length>0?`
         <div style="margin-bottom:14px">
@@ -3364,7 +3409,7 @@ function renderAdmin(){
             ② スタッフに所属店舗を紐付け<br>
             ③ 「📝 評価項目」タブで質問を確認(編集も可)<br>
             ④ URLを配布<br>
-            　・社員さんへ → <strong>?staff URL</strong>(自分の個人評価+他の社員さんを評価)<br>
+            　・社員さんへ → <strong>?staff URL</strong>(自分の自己評価+他の社員さんを評価)<br>
             　・全社員さんを評価してもらう場合 → <strong>?parttime URL</strong><br>
             　・店舗ごとに分けたい場合 → <strong>店舗別 ?parttime&store= URL</strong><br>
             ⑤ 「📊 集計」で結果を確認 → 名刺カードクリックで詳細表示<br><br>
@@ -3424,7 +3469,7 @@ function renderAdmin(){
             <input type="text" value="${(m.position||'').replace(/"/g,'&quot;')}" onblur="updateStaff('${m.id}','position',this.value)" placeholder="役職(店長など)" style="width:140px;flex:none;padding:6px 10px;font-size:12px">
             <button class="btn btn-xs btn-danger" onclick="delStaff('${m.id}')">削除</button>
           </div>
-          <input type="text" value="${(m.note||'').replace(/"/g,'&quot;')}" onblur="updateStaff('${m.id}','note',this.value)" placeholder="🎯 次回査定までの目標 (例: SNS発信を毎日 / 魚調理を覚える)" style="width:100%;padding:6px 10px;font-size:12px;color:#475569;margin-bottom:6px">
+          <input type="text" value="${(m.note||'').replace(/"/g,'&quot;')}" onblur="updateStaff('${m.id}','note',this.value)" placeholder="🎯 次回評価までの目標 (例: SNS発信を毎日 / 魚調理を覚える)" style="width:100%;padding:6px 10px;font-size:12px;color:#475569;margin-bottom:6px">
           <div style="border-top:1.5px dashed #cbd5e1;padding-top:6px;margin-top:4px">
             <div style="font-size:10px;font-weight:900;color:#475569;margin-bottom:4px">🏢 所属店舗 (複数選択可)</div>
             ${S.stores.length===0?`<div style="font-size:10px;color:#94a3b8;font-weight:700">店舗マスターで店舗を登録してください</div>`:`<div style="display:flex;flex-wrap:wrap;gap:6px">
@@ -3447,7 +3492,7 @@ function renderAdmin(){
           <div style="display:flex;flex-direction:column;gap:6px">
             <input type="text" placeholder="名前 (必須)" value="${S.newStaff.name}" oninput="S.newStaff.name=this.value">
             <input type="text" placeholder="役職 (例: 店長 / 社員 / 料理長)" value="${S.newStaff.position}" oninput="S.newStaff.position=this.value">
-            <input type="text" placeholder="🎯 次回査定までの目標 (任意)" value="${S.newStaff.note}" oninput="S.newStaff.note=this.value">
+            <input type="text" placeholder="🎯 次回評価までの目標 (任意)" value="${S.newStaff.note}" oninput="S.newStaff.note=this.value">
             <button class="btn btn-primary" onclick="addStaff()">＋ スタッフを追加</button>
           </div>
         </div>
@@ -3776,7 +3821,7 @@ function renderAdmin(){
           <!-- スタッフに資格を紐付け -->
           <div style="margin-top:14px;padding-top:10px;border-top:2px dashed #cbd5e1">
             <div style="font-size:13px;font-weight:900;margin-bottom:8px">🔗 スタッフに資格を紐付け</div>
-            <div style="font-size:11px;font-weight:700;color:#475569;margin-bottom:8px;line-height:1.5">📅 紐付けは下で選んだ期間の分として保存されます（期間カラム追加後）。</div>
+            <div style="font-size:11px;font-weight:700;color:#475569;margin-bottom:8px;line-height:1.5">📅 紐付けは下で選んだ期間の分として保存されます。</div>
             <div style="font-size:12px;font-weight:900;color:#475569;margin-bottom:6px">📅 紐付けする期間</div>
             <select onchange="S.qualPeriodKey=this.value;render()" style="margin-bottom:10px;font-size:14px">
               ${inputPeriodOptions().map(p=>`<option value="${p.id}" ${ensureInputPeriodKey(S.qualPeriodKey)===p.id?'selected':''}>${p.label}</option>`).join('')}
