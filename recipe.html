@@ -22,23 +22,23 @@ input,textarea,select{font-family:inherit;font-size:14px}
 .nv{background:transparent;border:none;padding:8px;cursor:pointer;color:#222;font-size:14px;display:inline-flex;align-items:center;gap:4px}
 .tb{padding:10px 14px;font-size:13px;background:transparent;border:none;cursor:pointer;color:#666;border-bottom:2px solid transparent;white-space:nowrap;display:inline-flex;align-items:center;gap:4px}
 .tb.on{color:#000;border-bottom-color:#000;font-weight:500}
-.cd{background:#fff;border-radius:12px;cursor:pointer;border:2px solid transparent;overflow:hidden;position:relative}
+.cd{background:#fff;border-radius:16px;cursor:pointer;border:2px solid transparent;overflow:hidden;position:relative;box-shadow:0 2px 10px rgba(0,0,0,0.08)}
 .cd.h{border-color:#E24B4A}
 .cd.c{border-color:#378ADD}
 .cd.n{border:0.5px solid #ddd}
-.fa{position:fixed;bottom:24px;right:max(20px,calc(50% - 220px));width:56px;height:56px;border-radius:50%;background:#000;color:#fff;border:none;display:flex;align-items:center;justify-content:center;cursor:pointer;z-index:10;box-shadow:0 4px 12px rgba(0,0,0,0.2);font-size:24px}
+.fa{position:fixed;bottom:24px;right:max(20px,calc(50% - 220px));width:56px;height:56px;border-radius:50%;background:linear-gradient(135deg,#085041,#0a6b54);color:#fff;border:none;display:flex;align-items:center;justify-content:center;cursor:pointer;z-index:10;box-shadow:0 4px 12px rgba(0,0,0,0.2);font-size:24px}
 .scl{display:flex;align-items:center;gap:4px;background:#FAEEDA;border-radius:999px;padding:4px;border:1px solid #FAC775}
-.scl button{width:30px;height:30px;border-radius:50%;border:none;background:#fff;color:#854F0B;cursor:pointer;font-size:16px;font-weight:600}
+.scl button{width:36px;height:36px;border-radius:50%;border:none;background:#fff;color:#854F0B;cursor:pointer;font-size:16px;font-weight:600}
 .scl button:disabled{opacity:0.4}
 .scl span{font-size:14px;font-weight:600;color:#854F0B;min-width:48px;text-align:center}
-.qb{font-size:12px;padding:4px 10px;border-radius:999px;border:0.5px solid #FAC775;cursor:pointer}
-.fb{padding:6px 10px;border-radius:999px;font-size:12px;border:0.5px solid #ddd;background:#fff;cursor:pointer;display:inline-flex;align-items:center;gap:3px}
+.qb{font-size:12px;padding:8px 12px;border-radius:999px;border:0.5px solid #FAC775;cursor:pointer}
+.fb{padding:9px 12px;border-radius:999px;font-size:12px;border:0.5px solid #ddd;background:#fff;cursor:pointer;display:inline-flex;align-items:center;gap:3px}
 .fb.on{background:#000;color:#fff;border-color:#000}
 .tg{font-size:11px;padding:2px 8px;border-radius:999px;font-weight:500;display:inline-flex;align-items:center;gap:3px}
 .tg.h{background:#FCEBEB;color:#791F1F}
 .tg.c{background:#E6F1FB;color:#0C447C}
-.gb{font-size:10px;padding:2px 7px;border-radius:999px;font-weight:500;background:#E1F5EE;color:#085041}
-.btn-p{padding:14px;background:#000;color:#fff;border:none;border-radius:10px;font-size:14px;font-weight:500;cursor:pointer;width:100%;display:flex;align-items:center;justify-content:center;gap:8px}
+.gb{font-size:11px;padding:2px 7px;border-radius:999px;font-weight:500;background:#E1F5EE;color:#085041}
+.btn-p{padding:14px;background:linear-gradient(135deg,#085041,#0a6b54);color:#fff;border:none;border-radius:10px;font-size:14px;font-weight:500;cursor:pointer;width:100%;display:flex;align-items:center;justify-content:center;gap:8px}
 .btn-out{padding:14px;background:#fff;color:#000;border:0.5px solid #ddd;border-radius:10px;font-size:14px;font-weight:500;cursor:pointer;width:100%}
 .fi{width:100%;padding:10px 12px;font-size:14px;border:0.5px solid #ddd;border-radius:8px;background:#fff;font-family:inherit;color:#1a1a1a}
 .fi:focus{outline:none;border-color:#000}
@@ -1037,7 +1037,11 @@ function doLogout() {
   render();
 }
 
+let _prevScreen = null;
 function render() {
+  const _sameScreen = _prevScreen === S.sc;
+  const _scrollY = _sameScreen ? window.scrollY : 0;
+  _prevScreen = S.sc;
   let h = '';
   if (S.sc === 'login') h = renderLogin();
   else if (S.sc === 'admin') h = renderAdmin();
@@ -1054,6 +1058,7 @@ function render() {
     + (S.printMode ? renderPrintModal() : '')
     + (S.toast ? `<div class="toast ${S.toast.isErr?'err':''}"><span>${S.toast.isErr?'⚠️':'✓'}</span> ${escapeHtml(S.toast.msg)}</div>` : '');
   bind();
+  if (_sameScreen && _scrollY > 0) window.scrollTo(0, _scrollY);
 }
 
 function renderLogin() {
@@ -2082,10 +2087,8 @@ function renderMenu() {
   const sortMode = S.sortMode || 'default';
   if (sortMode !== 'default') {
     // 各レシピの原価率を計算（1人前あたり）
-    const getRate = (v) => {
-      const r = calcRecipeRate(v);
-      return r.rate;
-    };
+    const _rateCache = sortMode === 'name' ? new Map() : new Map(l.map(v => [v, calcRecipeRate(v).rate]));
+    const getRate = (v) => _rateCache.get(v);
     l = [...l].sort((a, b) => {
       if (sortMode === 'name') {
         return (a.name||'').localeCompare(b.name||'', 'ja');
@@ -2143,13 +2146,16 @@ ${l.length === 0 ? `<p style="text-align:center;color:#999;font-size:13px;paddin
 <button class="usemark ${using?'on':''}" data-a="tu" data-x="${x.id}" data-stop="1"><span>${using?'⭐':'☆'}</span></button>
 ${x.imgURL ? `<img src="${escapeHtml(x.imgURL)}" loading="lazy" style="width:100%;height:140px;object-fit:cover;display:block">` : `<div style="height:120px;background:#f1efe8;display:flex;align-items:center;justify-content:center;color:#bbb;font-size:32px">📷</div>`}
 <div style="padding:10px 12px">
-<div style="display:flex;align-items:center;gap:6px;margin-bottom:5px"><p style="margin:0;font-size:14px;font-weight:500;flex:1">${escapeHtml(x.name)}</p>${x.temp==='h'?'<span class="tg h">🔥 温</span>':x.temp==='c'?'<span class="tg c">❄️ 冷</span>':''}</div>
-<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:5px">${x.genre?`<span class="gb">${escapeHtml(gl(x.genre))}</span>`:''}${x.season&&x.season!=='all'?`<span style="font-size:10px;padding:2px 7px;border-radius:999px;background:#EEEDFE;color:#3C3489;font-weight:500">${escapeHtml(sel(x.season))}</span>`:''}<span style="font-size:11px;color:#666">${escapeHtml(x.time||'')}</span>${(() => { const c = calcRecipeCost(x, 1); return c.items.filter(i=>i.found).length>0 ? `<span style="font-size:11px;color:#085041;font-weight:500">¥${fmtCost(c.totalRaw||c.total)}</span>` : ''; })()}${(() => {
-  // 原価率バッジ（1人前あたり）
+<div style="display:flex;align-items:center;gap:6px;margin-bottom:5px"><p style="margin:0;font-size:16px;font-weight:500;flex:1">${escapeHtml(x.name)}</p>${x.temp==='h'?'<span class="tg h">🔥 温</span>':x.temp==='c'?'<span class="tg c">❄️ 冷</span>':''}</div>
+<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:5px">${x.genre?`<span class="gb">${escapeHtml(gl(x.genre))}</span>`:''}${x.season&&x.season!=='all'?`<span style="font-size:10px;padding:2px 7px;border-radius:999px;background:#EEEDFE;color:#3C3489;font-weight:500">${escapeHtml(sel(x.season))}</span>`:''}<span style="font-size:11px;color:#666">${escapeHtml(x.time||'')}</span>${(() => {
+  // 原価と原価率バッジ（計算は1回だけ）
   const r = calcRecipeRate(x);
-  if (r.rate === null) return '';
-  const cs = rateColorSet(r.rate);
-  return `<span style="font-size:10px;padding:2px 7px;border-radius:999px;background:${cs.bg};color:${cs.col};font-weight:600">原価率 ${r.rate.toFixed(0)}%</span>`;
+  let s = r.hasCost ? `<span style="font-size:11px;color:#085041;font-weight:500">¥${fmtCost(r.totalCost)}</span>` : '';
+  if (r.rate !== null) {
+    const cs = rateColorSet(r.rate);
+    s += `<span style="font-size:11px;padding:2px 7px;border-radius:999px;background:${cs.bg};color:${cs.col};font-weight:600">原価率 ${r.rate.toFixed(0)}%</span>`;
+  }
+  return s;
 })()}</div>
 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:5px"><p style="margin:0;font-size:11px;color:#666">考案: ${escapeHtml(x.creator||'—')}</p>${using?'<span class="use-banner">⭐ 使用中</span>':''}${sho?`<span class="shr">🔗 ${(x.stores||[]).length}店舗</span>`:''}</div>
 </div></div>`;
