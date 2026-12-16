@@ -572,6 +572,20 @@ function renderRadarSvg(axisLabels,datasets,size){
 const STAFF_COLORS=['#dc2626','#2563eb','#15803d','#d97706','#7c3aed','#0891b2','#be185d','#65a30d','#c2410c','#4f46e5'];
 function staffColor(idx){return STAFF_COLORS[idx%STAFF_COLORS.length];}
 
+// Supabaseは1回で最大1000件までしか返らないため、評価・スコアはページングして全件読む
+async function fetchAllRows(table,orderCol,ascending){
+  const rows=[];
+  for(let start=0;;start+=1000){
+    let q=sb.from(table).select('*');
+    if(orderCol)q=q.order(orderCol,{ascending:!!ascending});
+    const {data,error}=await q.range(start,start+999);
+    if(error)return{data:rows,error};
+    rows.push(...(data||[]));
+    if(!data||data.length<1000)break;
+  }
+  return{data:rows,error:null};
+}
+
 async function loadAll(){
   S.loading=true;render();
   try{
@@ -587,8 +601,8 @@ async function loadAll(){
       sb.from('employee_special_abilities').select('*').order('created_at',{ascending:false}),
       sb.from('employee_partnotes').select('*').order('created_at',{ascending:false}),
       sb.from('employee_eval_assignments').select('*'),
-      sb.from('employee_evaluations').select('*').order('created_at',{ascending:false}),
-      sb.from('employee_evaluation_scores').select('*'),
+      fetchAllRows('employee_evaluations','created_at',false),
+      fetchAllRows('employee_evaluation_scores','id',true),
       sb.from('employee_evaluation_traits').select('*'),
       sb.from('employee_leader_eval_items').select('*').eq('is_active',true).order('sort_order',{ascending:true}),
     ]);
