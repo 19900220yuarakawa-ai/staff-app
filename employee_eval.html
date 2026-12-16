@@ -597,13 +597,13 @@ async function loadAll(){
       sb.from('employee_eval_items').select('*').eq('is_active',true).order('sort_order',{ascending:true}),
       sb.from('employee_trait_options').select('*').eq('is_active',true),
       sb.from('employee_qualifications').select('*').eq('is_active',true).order('sort_order',{ascending:true}),
-      sb.from('employee_staff_qualifications').select('*'),
-      sb.from('employee_special_abilities').select('*').order('created_at',{ascending:false}),
-      sb.from('employee_partnotes').select('*').order('created_at',{ascending:false}),
+      fetchAllRows('employee_staff_qualifications','id',true),
+      fetchAllRows('employee_special_abilities','created_at',false),
+      fetchAllRows('employee_partnotes','created_at',false),
       sb.from('employee_eval_assignments').select('*'),
       fetchAllRows('employee_evaluations','created_at',false),
       fetchAllRows('employee_evaluation_scores','id',true),
-      sb.from('employee_evaluation_traits').select('*'),
+      fetchAllRows('employee_evaluation_traits','id',true),
       sb.from('employee_leader_eval_items').select('*').eq('is_active',true).order('sort_order',{ascending:true}),
     ]);
     // どれか1つでも失敗したら、空データとして扱わずエラー表示にする
