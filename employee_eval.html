@@ -1504,6 +1504,25 @@ function renderViewMode(){
   // レーダーチャート(名刺カード)
   html+=renderRadarCards();
 
+  // アルバイトさんからの一言コメントも閲覧画面で見れるようにする (期間・店舗フィルタ連動、削除ボタンなし)
+  const viewNotes=(S.partnotes||[]).filter(n=>evalInPeriod(n,S.periodId)&&(!S.storeFilterId||n.store_id===S.storeFilterId));
+  html+=`<div class="card"><div style="padding:12px">
+    <div style="font-size:14px;font-weight:900;color:#9a3412;margin-bottom:8px">📝 アルバイトさんからの一言 (${viewNotes.length}件)</div>
+    ${viewNotes.length===0?`<div style="background:#f8fafc;border:1.5px dashed #cbd5e1;border-radius:10px;padding:20px;text-align:center;color:#94a3b8;font-size:13px;font-weight:700">この期間・店舗の一言はまだありません</div>`:viewNotes.map(n=>{
+      const noteStore=n.store_id?S.stores.find(s=>s.id===n.store_id):null;
+      return`<div style="border:2px solid #f59e0b;background:#fffbeb;border-radius:12px;padding:12px;margin-bottom:10px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;gap:6px">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <div style="font-size:11px;font-weight:900;color:#9a3412">📝 一言 (匿名)</div>
+            ${noteStore?`<span style="display:inline-flex;align-items:center;gap:3px;font-size:10px;font-weight:900;background:${noteStore.color||'#e0f2fe'};border:1.5px solid #1e293b;border-radius:6px;padding:2px 8px;color:#0f172a">🏢 ${noteStore.name}</span>`:''}
+          </div>
+          <div style="font-size:10px;font-weight:700;color:#94a3b8">${new Date(n.created_at).toLocaleString('ja-JP')}</div>
+        </div>
+        <div style="font-size:14px;font-weight:700;color:#0f172a;line-height:1.6;white-space:pre-wrap">${(n.message||'').replace(/</g,'&lt;')}</div>
+      </div>`;
+    }).join('')}
+  </div></div>`;
+
   document.getElementById('app').innerHTML=html;
 }
 
