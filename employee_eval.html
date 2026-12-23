@@ -1304,10 +1304,15 @@ async function toggleStaffQualification(staffId,qualId){
   const links=S.staffQualifications.filter(x=>x.staff_id===staffId&&x.qualification_id===qualId);
   const existing=links.find(x=>x.period_start===period.start&&x.period_end===period.end)
     ||(links.some(x=>x.period_start&&x.period_end)?null:links[0]);
+  // 別期間で登録済みの場合は、DBの一意制約 (staff_id+qualification_id) で新規登録できないため、
+  // 重複エラーにせず既存行の期間を選択中の期間へ付け替える。
+  const moveTarget=(!existing&&links.length>0)?links[0]:null;
 
   // 楽観的UI更新
   if(existing){
     S.staffQualifications=S.staffQualifications.filter(x=>x.id!==existing.id);
+  }else if(moveTarget){
+    S.staffQualifications=S.staffQualifications.map(x=>x.id===moveTarget.id?{...x,period_start:period.start,period_end:period.end}:x);
   }else{
     S.staffQualifications=[...S.staffQualifications,{id:'tmp_'+Date.now(),staff_id:staffId,qualification_id:qualId,period_start:period.start,period_end:period.end}];
   }
@@ -1316,6 +1321,9 @@ async function toggleStaffQualification(staffId,qualId){
   try{
     if(existing){
       const r=await sb.from('employee_staff_qualifications').delete().eq('id',existing.id);
+      if(r.error)throw r.error;
+    }else if(moveTarget){
+      const r=await sb.from('employee_staff_qualifications').update({period_start:period.start,period_end:period.end}).eq('id',moveTarget.id);
       if(r.error)throw r.error;
     }else{
       const r=await insertWithPeriod('employee_staff_qualifications',[{staff_id:staffId,qualification_id:qualId,...periodFields(period)}]);
